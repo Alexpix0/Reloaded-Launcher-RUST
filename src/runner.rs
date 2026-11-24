@@ -46,6 +46,7 @@ impl EngineSupervisor {
         &self.status
     }
 
+    #[allow(dead_code)]
     pub fn last_log(&self) -> Option<&str> {
         self.last_log.as_deref()
     }

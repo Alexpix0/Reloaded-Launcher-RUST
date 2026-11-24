@@ -8,6 +8,7 @@ pub struct SaveFileInfo {
     pub slot: u16,
     pub path: PathBuf,
     pub file_size: u64,
+    #[allow(dead_code)]
     pub last_modified: Option<std::time::SystemTime>,
     pub digest_hex: String,
 }

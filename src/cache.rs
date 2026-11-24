@@ -62,6 +62,7 @@ impl AssetCache {
     }
 
     /// Comprueba si se puede omitir el escaneo de assets (-S) porque ya fueron validados
+    #[allow(dead_code)]
     pub fn can_skip_asset_scan(&self, current_hash: &str) -> bool {
         self.is_validated && !self.last_zip_or_dir_hash.is_empty() && self.last_zip_or_dir_hash == current_hash
     }
