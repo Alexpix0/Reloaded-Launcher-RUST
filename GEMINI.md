@@ -18,7 +18,11 @@
 - **Rutas seguras:** Manejar rutas de Windows con `PathBuf` canónico, evitando fallos por espacios o caracteres especiales.
 
 ## 4. Comandos de Validación
-- `cargo check`: Chequeo rápido de tipos.
+- `cargo check`: Chequeo rápido de tipos en 1 segundo.
 - `cargo clippy -- -D warnings`: Linter de calidad de código Rust.
 - `cargo build --release`: Generación del ejecutable `.exe` optimizado para Windows 64-bit.
 - `cargo test`: Pruebas de importación, validación de assets y gestión de saves.
+
+## 5. Rendimiento y Velocidad de Desarrollo
+- **Validación instantánea:** Usar exclusivamente `cargo check` incremental durante el desarrollo; reservar `cargo build --release` para empaquetados finales.
+- **Procesos desacoplados:** Jamás dejar procesos GUI interactivos bloqueando la terminal del agente. Usar `Start-Process` independiente.
