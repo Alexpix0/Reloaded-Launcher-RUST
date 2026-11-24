@@ -1,4 +1,5 @@
 use crate::config::LauncherConfig;
+use crate::importer::GameImporter;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -104,17 +105,8 @@ impl EngineSupervisor {
         let game_file = if config.game_path.is_file() {
             config.game_path.clone()
         } else {
-            // Buscar ejecutable o datos del juego en la carpeta configurada
-            let possible_files = ["Pokemon Reloaded.exe", "Pokemon Reloaded", "game.exe", "game.gmk"];
-            let mut found = None;
-            for name in possible_files {
-                let candidate = config.game_path.join(name);
-                if candidate.is_file() {
-                    found = Some(candidate);
-                    break;
-                }
-            }
-            found.unwrap_or_else(|| config.game_path.clone())
+            let (_, detected_exe) = GameImporter::check_game_folder(&config.game_path);
+            detected_exe.unwrap_or_else(|| config.game_path.clone())
         };
 
         let mut cmd = Command::new(&runner_exe);

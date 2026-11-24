@@ -265,7 +265,37 @@ impl LauncherApp {
 
         ui.group(|ui| {
             ui.label(RichText::new("Importar archivo .ZIP del juego").strong());
-            if ui.button("📂 Seleccionar archivo ZIP de Pokémon Reloaded").clicked() {
+
+            // Detectar si hay un zip en la carpeta raíz del launcher
+            let local_zips: Vec<PathBuf> = std::fs::read_dir(".")
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().map_or(false, |ext| ext.eq_ignore_ascii_case("zip")))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if let Some(zip_file) = local_zips.first() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("📦 ZIP detectado:").color(Color32::from_rgb(100, 220, 100)).strong());
+                    ui.label(RichText::new(zip_file.file_name().unwrap_or_default().to_string_lossy()).size(12.0));
+                });
+                if ui.button("⚡ Extraer e Instalar este ZIP automáticamente").clicked() {
+                    match GameImporter::extract_game_zip(zip_file, &self.config.game_path, &mut self.cache) {
+                        Ok(count) => {
+                            self.status_message = Some((format!("¡Instalación completada! ({} archivos extraídos)", count), false));
+                            self.refresh_saves();
+                        }
+                        Err(e) => {
+                            self.status_message = Some((format!("Error extrayendo ZIP: {}", e), true));
+                        }
+                    }
+                }
+                ui.separator();
+            }
+
+            if ui.button("📂 Seleccionar otro archivo ZIP...").clicked() {
                 if let Some(file_path) = rfd::FileDialog::new()
                     .add_filter("Archivo comprimido", &["zip"])
                     .pick_file()

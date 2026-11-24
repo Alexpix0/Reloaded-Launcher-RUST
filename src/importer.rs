@@ -54,15 +54,33 @@ impl GameImporter {
             return (false, None);
         }
 
-        let candidates = [
-            game_dir.join("Pokemon Reloaded.exe"),
-            game_dir.join("Pokemon Reloaded"),
-            game_dir.join("game.exe"),
-        ];
+        if let Ok(entries) = fs::read_dir(game_dir) {
+            let mut best_exe: Option<(PathBuf, u64)> = None;
 
-        for c in candidates {
-            if c.is_file() {
-                return (true, Some(c));
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("exe"))
+                        .unwrap_or(false)
+                {
+                    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if file_name.to_lowercase().contains("reloaded") {
+                        return (true, Some(path));
+                    }
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if size > 10 * 1024 * 1024 {
+                        if best_exe.as_ref().map(|(_, s)| size > *s).unwrap_or(true) {
+                            best_exe = Some((path, size));
+                        }
+                    }
+                }
+            }
+
+            if let Some((path, _)) = best_exe {
+                return (true, Some(path));
             }
         }
 
