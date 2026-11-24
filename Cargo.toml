@@ -29,8 +29,8 @@ incremental = true
 codegen-units = 16
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = 2
+lto = "off"
 strip = true
 codegen-units = 16
 panic = "abort"
