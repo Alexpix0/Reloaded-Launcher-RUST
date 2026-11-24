@@ -41,6 +41,10 @@ pub struct LauncherConfig {
     pub show_fps: bool,
     pub auto_backup_saves: bool,
     pub strict_data_check: bool,
+    pub crt_enabled: bool,
+    pub crt_curvature: f32,
+    pub crt_scanline: f32,
+    pub gb_enabled: bool,
 }
 
 impl Default for LauncherConfig {
@@ -52,6 +56,10 @@ impl Default for LauncherConfig {
             show_fps: false,
             auto_backup_saves: true,
             strict_data_check: false,
+            crt_enabled: false,
+            crt_curvature: 0.03,
+            crt_scanline: 0.25,
+            gb_enabled: false,
         }
     }
 }

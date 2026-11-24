@@ -3,6 +3,7 @@
 mod cache;
 mod config;
 mod importer;
+mod mods_manager;
 mod runner;
 mod saves;
 mod ui;

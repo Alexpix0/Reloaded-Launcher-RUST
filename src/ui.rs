@@ -11,6 +11,7 @@ pub enum Tab {
     Play,
     Saves,
     Files,
+    Shaders,
     Settings,
 }
 
@@ -70,6 +71,7 @@ impl eframe::App for LauncherApp {
                 ui.selectable_value(&mut self.current_tab, Tab::Play, "▶ Jugar");
                 ui.selectable_value(&mut self.current_tab, Tab::Saves, "💾 Partidas (Saves)");
                 ui.selectable_value(&mut self.current_tab, Tab::Files, "📦 Importador y Caché");
+                ui.selectable_value(&mut self.current_tab, Tab::Shaders, "🎨 Shaders y Mods");
                 ui.selectable_value(&mut self.current_tab, Tab::Settings, "⚙ Ajustes");
             });
             ui.add_space(4.0);
@@ -87,6 +89,7 @@ impl eframe::App for LauncherApp {
                 Tab::Play => self.render_play_tab(ui),
                 Tab::Saves => self.render_saves_tab(ui),
                 Tab::Files => self.render_files_tab(ui),
+                Tab::Shaders => self.render_shaders_tab(ui),
                 Tab::Settings => self.render_settings_tab(ui),
             }
         });
@@ -175,6 +178,9 @@ impl LauncherApp {
                     let backups_dir = PathBuf::from("backups");
                     let _ = SaveManager::backup_all_active_saves(&self.config.game_path, &backups_dir);
                 }
+
+                // Sincronizar shaders y mods configurados en game/mods/
+                let _ = crate::mods_manager::ModsManager::sync_with_config(&self.config);
 
                 // Sugerencia 2: Lanzar proceso supervisado y desacoplado
                 if let Err(e) = self.supervisor.launch(&self.config) {
@@ -358,6 +364,79 @@ impl LauncherApp {
                 self.status_message = Some((format!("Error guardando configuración: {}", e), true));
             } else {
                 self.status_message = Some(("Configuración guardada correctamente.".to_string(), false));
+            }
+        }
+    }
+
+    fn render_shaders_tab(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.heading("Filtros Visuales, Shaders y Mods (OpenGMK)");
+        ui.label(RichText::new("Los shaders se aplican en tiempo real mediante el motor OpenGMK usando la arquitectura de mods.").size(12.0).color(Color32::GRAY));
+
+        ui.add_space(10.0);
+
+        // Grupo Filtro CRT
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.config.crt_enabled, RichText::new("📺 Filtro CRT Retro (Tubo Catódico)").strong());
+            });
+
+            if self.config.crt_enabled {
+                ui.add_space(5.0);
+                ui.label(RichText::new("Añade scanlines, ligera curvatura y resplandor arcade característico de pantallas CRT.").size(11.0).color(Color32::LIGHT_GRAY));
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Curvatura:");
+                    ui.add(egui::Slider::new(&mut self.config.crt_curvature, 0.0..=0.10).step_by(0.005));
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Intensidad Scanlines:");
+                    ui.add(egui::Slider::new(&mut self.config.crt_scanline, 0.0..=0.80).step_by(0.05));
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Presets:");
+                    if ui.button("Sutil").clicked() {
+                        self.config.crt_curvature = 0.02;
+                        self.config.crt_scanline = 0.20;
+                    }
+                    if ui.button("Clásico TV").clicked() {
+                        self.config.crt_curvature = 0.04;
+                        self.config.crt_scanline = 0.35;
+                    }
+                    if ui.button("Arcade Intenso").clicked() {
+                        self.config.crt_curvature = 0.07;
+                        self.config.crt_scanline = 0.55;
+                    }
+                });
+            }
+        });
+
+        ui.add_space(15.0);
+
+        // Grupo Filtro Game Boy
+        ui.group(|ui| {
+            ui.checkbox(&mut self.config.gb_enabled, RichText::new("🟢 Filtro Game Boy Clásico (DMG Monocromo)").strong());
+            if self.config.gb_enabled {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Transforma la paleta de colores del juego a los 4 tonos verdosos originales de Game Boy.").size(11.0).color(Color32::LIGHT_GRAY));
+            }
+        });
+
+        ui.add_space(20.0);
+
+        if ui.button(RichText::new("💾 Guardar y Aplicar Shaders").size(15.0).strong()).clicked() {
+            let _ = self.config.save();
+            match crate::mods_manager::ModsManager::sync_with_config(&self.config) {
+                Ok(_) => {
+                    self.status_message = Some(("Shaders guardados y sincronizados en game/mods/".to_string(), false));
+                }
+                Err(e) => {
+                    self.status_message = Some((format!("Error aplicando shaders: {}", e), true));
+                }
             }
         }
     }
