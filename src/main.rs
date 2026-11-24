@@ -7,6 +7,7 @@ mod mods_manager;
 mod runner;
 mod saves;
 mod ui;
+mod ui_widgets;
 
 use eframe::egui::Vec2;
 use ui::LauncherApp;
@@ -15,8 +16,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_decorations(false)
-            .with_inner_size(Vec2::new(820.0, 590.0))
-            .with_min_inner_size(Vec2::new(760.0, 520.0))
+            .with_inner_size(Vec2::new(880.0, 580.0))
+            .with_min_inner_size(Vec2::new(800.0, 540.0))
             .with_resizable(true)
             .with_title("Pokémon Reloaded Launcher (OpenGMK 64-bit)"),
         ..Default::default()
