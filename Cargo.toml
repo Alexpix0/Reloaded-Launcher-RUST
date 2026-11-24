@@ -21,8 +21,16 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 rfd = "0.15"
 reloaded-cleanroom = { path = "crates/reloaded-cleanroom" }
 
+[profile.dev]
+opt-level = 0
+debug = 0
+strip = "debuginfo"
+incremental = true
+codegen-units = 16
+
 [profile.release]
 opt-level = 3
 lto = "thin"
 strip = true
-codegen-units = 1
+codegen-units = 16
+panic = "abort"
