@@ -26,27 +26,27 @@ pub struct LauncherApp {
 
 impl LauncherApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Tema visual oscuro estilo Material 3 Expressive (inspirado en el port Android)
+        // Tema visual de alto contraste oscuro / gaming moderno (Obsidian + Gold + Sky Blue)
         let mut visuals = egui::Visuals::dark();
         visuals.override_text_color = Some(Color32::from_rgb(241, 245, 249));
-        visuals.panel_fill = Color32::from_rgb(13, 17, 23); // Fondo profundo
-        visuals.window_fill = Color32::from_rgb(18, 22, 31);
-        visuals.faint_bg_color = Color32::from_rgb(24, 29, 41);
-        visuals.extreme_bg_color = Color32::from_rgb(9, 11, 16);
+        visuals.panel_fill = Color32::from_rgb(11, 15, 23); // Fondo profundo
+        visuals.window_fill = Color32::from_rgb(15, 20, 30);
+        visuals.faint_bg_color = Color32::from_rgb(20, 26, 38);
+        visuals.extreme_bg_color = Color32::from_rgb(8, 11, 18);
 
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(22, 27, 38);
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 64));
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(18, 24, 36);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(32, 42, 60));
         visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
 
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 32, 45);
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(42, 52, 73));
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(22, 29, 44);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 72));
         visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
 
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 47, 66);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 44, 66);
         visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2_f32, Color32::from_rgb(56, 189, 248)); // Sky Blue
         visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
 
-        visuals.widgets.active.bg_fill = Color32::from_rgb(48, 60, 84);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(40, 56, 84);
         visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, Color32::from_rgb(255, 203, 5)); // Gold accent
         visuals.widgets.active.rounding = egui::Rounding::same(8.0);
 
@@ -71,13 +71,22 @@ impl LauncherApp {
         self.saves = SaveManager::scan_saves(&self.config.game_path);
     }
 
-    /// Marco contenedor para tarjetas estilizadas (estilo Material 3 Expressive)
+    /// Marco estándar para tarjetas
     fn card_frame() -> egui::Frame {
         egui::Frame::none()
-            .fill(Color32::from_rgb(20, 24, 34))
-            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(35, 42, 60)))
+            .fill(Color32::from_rgb(17, 23, 35))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 62)))
             .rounding(egui::Rounding::same(12.0))
             .inner_margin(egui::Margin::same(16.0))
+    }
+
+    /// Marco destacado con resplandor suave para tarjetas hero
+    fn hero_card_frame() -> egui::Frame {
+        egui::Frame::none()
+            .fill(Color32::from_rgb(19, 27, 43))
+            .stroke(egui::Stroke::new(1.2_f32, Color32::from_rgb(46, 62, 92)))
+            .rounding(egui::Rounding::same(14.0))
+            .inner_margin(egui::Margin::symmetric(18.0, 16.0))
     }
 
     /// Pestaña de navegación tipo 'Pill'
@@ -85,14 +94,14 @@ impl LauncherApp {
         let is_selected = *current == target;
         let (bg, border, text_color) = if is_selected {
             (
-                Color32::from_rgb(30, 41, 62),
-                Color32::from_rgb(56, 189, 248), // Borde celeste activo
+                Color32::from_rgb(28, 38, 58),
+                Color32::from_rgb(255, 203, 5), // Borde dorado activo
                 Color32::WHITE,
             )
         } else {
             (
-                Color32::from_rgb(18, 22, 31),
-                Color32::from_rgb(30, 37, 52),
+                Color32::from_rgb(16, 21, 31),
+                Color32::from_rgb(28, 36, 52),
                 Color32::from_rgb(148, 163, 184),
             )
         };
@@ -139,74 +148,130 @@ impl eframe::App for LauncherApp {
             _ => {}
         }
 
-        // Encabezado y barra superior de pestañas
-        egui::TopBottomPanel::top("top_header")
+        // 1. Barra de título personalizada para ventana sin bordes de Windows
+        egui::TopBottomPanel::top("window_titlebar")
+            .exact_height(34.0)
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(14, 17, 24))
-                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(28, 34, 48)))
-                    .inner_margin(egui::Margin::symmetric(18.0, 12.0)),
+                    .fill(Color32::from_rgb(8, 12, 19))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(24, 32, 48)))
+                    .inner_margin(egui::Margin::symmetric(14.0, 5.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading(
-                        RichText::new("⚡ Pokémon Reloaded Launcher")
-                            .size(20.0)
-                            .color(Color32::from_rgb(255, 203, 5)) // Gold
-                            .strong(),
-                    );
+                    // Marca e identidad izquierda
+                    ui.label(RichText::new("⚡").size(15.0).color(Color32::from_rgb(255, 203, 5)));
                     ui.label(
-                        RichText::new("OpenGMK 64-bit")
-                            .size(11.0)
-                            .color(Color32::from_rgb(56, 189, 248))
+                        RichText::new("POKÉMON RELOADED")
+                            .size(13.0)
+                            .color(Color32::WHITE)
                             .strong(),
                     );
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(14, 116, 144))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("OPEN GMK 64-BIT")
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(224, 242, 254))
+                                    .strong(),
+                            );
+                        });
+
+                    // Espacio central arrastrable para mover la ventana
+                    let available_w = (ui.available_width() - 74.0).max(0.0);
+                    let (_rect, drag_resp) = ui.allocate_exact_size(Vec2::new(available_w, 24.0), egui::Sense::drag());
+                    if drag_resp.dragged() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+
+                    // Botones de control de ventana a la derecha
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("v0.1.2").size(11.0).color(Color32::GRAY));
+                        let close_btn = egui::Button::new(
+                            RichText::new("✕").size(12.0).color(Color32::from_rgb(203, 213, 225)).strong(),
+                        )
+                        .fill(Color32::from_rgb(24, 30, 44))
+                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 70)))
+                        .rounding(egui::Rounding::same(6.0))
+                        .min_size(Vec2::new(28.0, 22.0));
+
+                        if ui.add(close_btn).on_hover_text("Cerrar Launcher").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+
+                        let min_btn = egui::Button::new(
+                            RichText::new("─").size(12.0).color(Color32::from_rgb(148, 163, 184)).strong(),
+                        )
+                        .fill(Color32::from_rgb(24, 30, 44))
+                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 70)))
+                        .rounding(egui::Rounding::same(6.0))
+                        .min_size(Vec2::new(28.0, 22.0));
+
+                        if ui.add(min_btn).on_hover_text("Minimizar").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
                     });
                 });
+            });
 
-                ui.add_space(8.0);
-
-                // Barra de pestañas redondeadas tipo pills
+        // 2. Encabezado de navegación por pestañas estilo gamer
+        egui::TopBottomPanel::top("top_header")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(13, 17, 26))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(26, 35, 52)))
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     Self::nav_pill(ui, &mut self.current_tab, Tab::Play, "▶", "Jugar");
                     Self::nav_pill(ui, &mut self.current_tab, Tab::Saves, "💾", "Partidas");
                     Self::nav_pill(ui, &mut self.current_tab, Tab::Files, "📦", "Importador");
                     Self::nav_pill(ui, &mut self.current_tab, Tab::Shaders, "🎨", "Shaders y Mods");
                     Self::nav_pill(ui, &mut self.current_tab, Tab::Settings, "⚙", "Ajustes");
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("v0.1.4").size(11.0).color(Color32::from_rgb(100, 116, 139)));
+                    });
                 });
             });
 
-        // Contenido principal
+        // 3. Contenido principal
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(15, 18, 26))
-                    .inner_margin(egui::Margin::same(18.0)),
+                    .fill(Color32::from_rgb(11, 15, 23))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(24, 32, 48)))
+                    .inner_margin(egui::Margin::symmetric(18.0, 14.0)),
             )
             .show(ctx, |ui| {
-                // Banner de notificación/estado si existe
-                if let Some((msg, is_error)) = &self.status_message {
-                    let bg = if *is_error { Color32::from_rgb(60, 20, 25) } else { Color32::from_rgb(20, 50, 35) };
-                    let text_color = if *is_error { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(74, 222, 128) };
-                    egui::Frame::none()
-                        .fill(bg)
-                        .rounding(egui::Rounding::same(8.0))
-                        .inner_margin(egui::Margin::symmetric(14.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(text_color).strong());
-                        });
-                    ui.add_space(10.0);
-                }
+                egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                    // Banner de notificación/estado si existe
+                    if let Some((msg, is_error)) = &self.status_message {
+                        let bg = if *is_error { Color32::from_rgb(60, 20, 25) } else { Color32::from_rgb(20, 50, 35) };
+                        let text_color = if *is_error { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(74, 222, 128) };
+                        let border_color = if *is_error { Color32::from_rgb(120, 30, 40) } else { Color32::from_rgb(30, 90, 50) };
+                        egui::Frame::none()
+                            .fill(bg)
+                            .stroke(egui::Stroke::new(1.0_f32, border_color))
+                            .rounding(egui::Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(msg).color(text_color).strong());
+                            });
+                        ui.add_space(10.0);
+                    }
 
-                match self.current_tab {
-                    Tab::Play => self.render_play_tab(ui),
-                    Tab::Saves => self.render_saves_tab(ui),
-                    Tab::Files => self.render_files_tab(ui),
-                    Tab::Shaders => self.render_shaders_tab(ui),
-                    Tab::Settings => self.render_settings_tab(ui),
-                }
+                    match self.current_tab {
+                        Tab::Play => self.render_play_tab(ui),
+                        Tab::Saves => self.render_saves_tab(ui),
+                        Tab::Files => self.render_files_tab(ui),
+                        Tab::Shaders => self.render_shaders_tab(ui),
+                        Tab::Settings => self.render_settings_tab(ui),
+                    }
+                });
             });
     }
 }
@@ -216,75 +281,150 @@ impl LauncherApp {
         let (game_ok, game_exe) = GameImporter::check_game_folder(&self.config.game_path);
         let runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
 
-        // 1. Tarjeta de Estado de Instalación
-        Self::card_frame().show(ui, |ui| {
+        // 1. Tarjeta Hero / Estado General del Motor
+        Self::hero_card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("📁 Estado de la Instalación").strong().size(15.0));
+                ui.label(RichText::new("⚡ ESTADO DEL SISTEMA").size(11.0).color(Color32::from_rgb(255, 203, 5)).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if runner_found && game_ok {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(20, 83, 45))
+                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
+                            .rounding(egui::Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("🟢 LISTO PARA JUGAR").size(10.5).color(Color32::from_rgb(187, 247, 208)).strong());
+                            });
+                    } else {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(88, 28, 28))
+                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
+                            .rounding(egui::Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("🔴 ACCIÓN REQUERIDA").size(10.5).color(Color32::from_rgb(254, 202, 202)).strong());
+                            });
+                    }
+                });
             });
-            ui.add_space(6.0);
+
+            ui.add_space(8.0);
 
             ui.horizontal(|ui| {
                 if game_ok {
                     ui.label(RichText::new("🟢").size(12.0));
-                    ui.label(RichText::new("Archivos del Juego Listos").color(Color32::from_rgb(74, 222, 128)).strong());
-                    if let Some(exe) = game_exe {
-                        ui.label(RichText::new(format!("({:?})", exe.file_name().unwrap_or_default())).size(11.0).color(Color32::GRAY));
+                    ui.label(RichText::new("Archivos del Juego:").strong());
+                    if let Some(exe) = &game_exe {
+                        ui.label(RichText::new(exe.file_name().unwrap_or_default().to_string_lossy()).color(Color32::from_rgb(74, 222, 128)).strong());
                     }
                 } else {
                     ui.label(RichText::new("🔴").size(12.0));
-                    ui.label(RichText::new("No se detectaron archivos de juego").color(Color32::from_rgb(248, 113, 113)).strong());
-                    ui.label(RichText::new("(Ve a la pestaña 'Importador' para cargar tu .zip)").size(11.0).color(Color32::GRAY));
+                    ui.label(RichText::new("Archivos no detectados").color(Color32::from_rgb(248, 113, 113)).strong());
+                    ui.label(RichText::new("(Ve a la pestaña 'Importador' para extraer tu .zip)").size(11.0).color(Color32::GRAY));
                 }
             });
 
             ui.horizontal(|ui| {
                 if runner_found {
                     ui.label(RichText::new("⚡").size(12.0));
-                    ui.label("Motor OpenGMK x86_64:");
-                    ui.label(RichText::new("Preparado (Nativo en Rust)").color(Color32::from_rgb(74, 222, 128)).strong());
+                    ui.label(RichText::new("Motor OpenGMK x86_64:").strong());
+                    ui.label(RichText::new("Nativo en Rust (Cleanroom, cero emulación)").color(Color32::from_rgb(56, 189, 248)));
                 } else {
                     ui.label(RichText::new("⚠️").size(12.0));
-                    ui.label("Motor OpenGMK:");
+                    ui.label(RichText::new("Motor OpenGMK:").strong());
                     ui.label(RichText::new("gm8emulator.exe no encontrado en /bin").color(Color32::from_rgb(248, 113, 113)).strong());
                 }
             });
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🛡️").size(12.0));
-                ui.label("Respaldo atómico de partidas:");
-                ui.label(RichText::new("Activo con SHA-256 antes de cada sesión").color(Color32::from_rgb(148, 163, 184)));
+                ui.label(RichText::new("🔍").size(12.0));
+                ui.label(RichText::new("Caché de Assets CRC32:").strong());
+                if self.cache.is_validated {
+                    ui.label(RichText::new(format!("Validada ({} recursos) • Arranque instantáneo", self.cache.asset_count)).color(Color32::from_rgb(148, 163, 184)));
+                } else {
+                    ui.label(RichText::new("Pendiente de verificación (-S en próximo arranque)").color(Color32::from_rgb(250, 204, 21)));
+                }
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // 2. Tarjeta de Rendimiento y FPS
+        // 2. Ficha de Entrenador (Guardado Activo y Progreso)
         Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("⚡ Pacing y Tasa de Refresco (OpenGMK)").strong().size(15.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("🛡️ Ficha de Entrenador (Partida Activa)").strong().size(14.0));
+            });
+            ui.add_space(6.0);
+
+            if let Some(active_save) = self.saves.iter().max_by_key(|s| s.last_modified) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Ranura #{}", active_save.slot))
+                            .size(13.0)
+                            .color(Color32::from_rgb(56, 189, 248))
+                            .strong(),
+                    );
+                    ui.label(format!("•  {} KB", (active_save.file_size + 1023) / 1024));
+                    let preview_hash = if active_save.digest_hex.len() >= 12 {
+                        &active_save.digest_hex[..12]
+                    } else {
+                        &active_save.digest_hex
+                    };
+                    ui.label(RichText::new(format!("•  SHA-256: {}...", preview_hash)).size(11.0).color(Color32::GRAY));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("🛡️ Respaldar Ahora").clicked() {
+                            let backups_dir = PathBuf::from("backups");
+                            match SaveManager::create_automatic_backup(&active_save.path, &backups_dir) {
+                                Ok(p) => {
+                                    self.status_message = Some((format!("Backup creado: {:?}", p.file_name().unwrap_or_default()), false));
+                                }
+                                Err(e) => {
+                                    self.status_message = Some((format!("Error en backup: {}", e), true));
+                                }
+                            }
+                        }
+                    });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("🎮 Nueva Aventura:").size(13.0).color(Color32::from_rgb(250, 204, 21)).strong());
+                    ui.label(RichText::new("Sin partidas previas detectadas. Se protegerá automáticamente al guardar.").color(Color32::from_rgb(148, 163, 184)).size(12.0));
+                });
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 3. Tarjeta de Rendimiento e Interpolación de FPS
+        Self::card_frame().show(ui, |ui| {
+            ui.label(RichText::new("⚡ Pacing y Tasa de Refresco (OpenGMK)").strong().size(14.0));
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                ui.label("Tasa de Cuadros:");
+                ui.label(RichText::new("Tasa de Cuadros:").color(Color32::from_rgb(203, 213, 225)).size(12.5));
                 let modes = [
-                    (FpsMode::Native30, "30 FPS (Classic)"),
-                    (FpsMode::Fps60, "60 FPS (Recomendado)"),
-                    (FpsMode::Fps120, "120 FPS (Alta Fluidez)"),
-                    (FpsMode::AutoVsync, "Auto (VSync)"),
-                    (FpsMode::Uncapped, "Sin Límite"),
+                    (FpsMode::Native30, "30 FPS", "Classic"),
+                    (FpsMode::Fps60, "60 FPS", "Recomendado"),
+                    (FpsMode::Fps120, "120 FPS", "Ultra"),
+                    (FpsMode::AutoVsync, "Auto", "VSync"),
+                    (FpsMode::Uncapped, "Sin Límite", "Max"),
                 ];
 
-                for (mode, label) in modes {
+                for (mode, label, sub) in modes {
                     let is_active = self.config.fps_mode == mode;
                     let (bg, border, text_color) = if is_active {
                         (Color32::from_rgb(37, 99, 235), Color32::from_rgb(96, 165, 250), Color32::WHITE)
                     } else {
-                        (Color32::from_rgb(26, 31, 44), Color32::from_rgb(42, 50, 72), Color32::from_rgb(148, 163, 184))
+                        (Color32::from_rgb(22, 28, 42), Color32::from_rgb(36, 46, 68), Color32::from_rgb(148, 163, 184))
                     };
 
-                    let btn = egui::Button::new(RichText::new(label).size(12.0).color(text_color).strong())
+                    let btn_text = format!("{} ({})", label, sub);
+                    let btn = egui::Button::new(RichText::new(btn_text).size(12.0).color(text_color).strong())
                         .fill(bg)
-                        .stroke(egui::Stroke::new(1.0_f32, border))
-                        .rounding(egui::Rounding::same(6.0));
+                        .stroke(egui::Stroke::new(if is_active { 1.5_f32 } else { 1.0_f32 }, border))
+                        .rounding(egui::Rounding::same(8.0))
+                        .min_size(Vec2::new(0.0, 30.0));
 
                     if ui.add(btn).clicked() {
                         self.config.fps_mode = mode;
@@ -294,32 +434,32 @@ impl LauncherApp {
             });
 
             ui.add_space(6.0);
-            if ui.checkbox(&mut self.config.show_fps, "Mostrar contador de FPS en pantalla (-F)").changed() {
+            if ui.checkbox(&mut self.config.show_fps, "Mostrar medidor de FPS en pantalla (-F)").changed() {
                 let _ = self.config.save();
             }
         });
 
-        ui.add_space(20.0);
+        ui.add_space(16.0);
 
-        // 3. Botón Gigante Call-to-Action (Play Button)
+        // 4. Botón Call-to-Action Hero (Play Button)
         let is_running = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
 
         let button_text = if is_running {
-            "⚡ JUEGO EN EJECUCIÓN (EN SEGUNDO PLANO) ⚡"
+            "⚡ JUEGO EN EJECUCIÓN (SEGUNDO PLANO) ⚡"
         } else {
-            "🎮  ▶  INICIAR POKÉMON RELOADED"
+            "🎮   ▶   INICIAR POKÉMON RELOADED"
         };
 
         let play_btn = egui::Button::new(
             RichText::new(button_text)
-                .size(17.0)
+                .size(17.5)
                 .color(Color32::WHITE)
                 .strong(),
         )
-        .min_size(Vec2::new(380.0, 52.0))
-        .fill(Color32::from_rgb(225, 29, 72)) // Crimson Poké-Red
-        .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(255, 203, 5))) // Borde dorado
-        .rounding(egui::Rounding::same(14.0));
+        .min_size(Vec2::new(420.0, 54.0))
+        .fill(Color32::from_rgb(225, 29, 72)) // Poké Crimson
+        .stroke(egui::Stroke::new(2.0_f32, Color32::from_rgb(255, 203, 5))) // Borde dorado eléctrico
+        .rounding(egui::Rounding::same(12.0));
 
         ui.vertical_centered(|ui| {
             if ui.add_enabled(!is_running && game_ok && runner_found, play_btn).clicked() {
@@ -397,19 +537,32 @@ impl LauncherApp {
                 ui.label(RichText::new("No se detectaron archivos de guardado (.sav) en la carpeta del juego.").italics());
             });
         } else {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for save in &self.saves {
-                    Self::card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("🎮 Ranura #{}", save.slot)).strong().color(Color32::from_rgb(56, 189, 248)));
-                            ui.label(format!("Tamaño: {} KB", save.file_size / 1024));
-                            ui.label(RichText::new(format!("SHA-256: {}", &save.digest_hex[..8])).size(11.0).color(Color32::GRAY));
+            for save in &self.saves {
+                Self::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("🎮 Ranura #{}", save.slot)).strong().size(13.5).color(Color32::from_rgb(56, 189, 248)));
+                        ui.label(format!("•  {} KB", (save.file_size + 1023) / 1024));
+                        let preview = if save.digest_hex.len() >= 12 { &save.digest_hex[..12] } else { &save.digest_hex };
+                        ui.label(RichText::new(format!("•  SHA-256: {}...", preview)).size(11.0).color(Color32::GRAY));
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("🛡️ Respaldar Ranura").clicked() {
+                                let backups_dir = PathBuf::from("backups");
+                                match SaveManager::create_automatic_backup(&save.path, &backups_dir) {
+                                    Ok(p) => {
+                                        self.status_message = Some((format!("Backup creado para ranura #{}: {:?}", save.slot, p.file_name().unwrap_or_default()), false));
+                                    }
+                                    Err(e) => {
+                                        self.status_message = Some((format!("Error: {}", e), true));
+                                    }
+                                }
+                            }
                         });
-                        ui.label(RichText::new(format!("{:?}", save.path)).size(11.0).color(Color32::DARK_GRAY));
                     });
-                    ui.add_space(6.0);
-                }
-            });
+                    ui.label(RichText::new(format!("{:?}", save.path)).size(10.5).color(Color32::DARK_GRAY));
+                });
+                ui.add_space(6.0);
+            }
         }
     }
 
