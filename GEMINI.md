@@ -1,28 +1,34 @@
 # Reglas del Proyecto: Reloaded-Launcher-RUST
 
 ## 1. Identidad y Stack Exacto
-- **Stack:** Rust 2021 (x86_64-pc-windows-msvc) nativo para Windows 10 y 11 (64 bits).
-- **Propósito:** Lanzador, gestor de partidas (saves), configuración de rendimiento e importador de Pokémon Reloaded sobre el motor OpenGMK.
+- **Stack:** Rust 2021 (`stable-x86_64-pc-windows-gnu`, `rustc 1.100`, `eframe`/`egui 0.29` con `glow`, `w64devkit` GCC 13.2) nativo para Windows 10 y 11 (64 bits).
+- **Propósito:** Lanzador nativo v0.2.0, supervisor desacoplado (`CREATE_NO_WINDOW`), gestor de partidas atómicas, selector de pacing FPS, filtros retro (CRT / Game Boy DMG) e importador `.zip` de Pokémon Reloaded sobre OpenGMK (`gm8emulator.exe`).
 
 ## 2. Mapa de Arquitectura
 - `src/`:
-  - `main.rs`: Entry point del launcher en Windows (`#![windows_subsystem = "windows"]` en release).
-  - `ui/`: Interfaz gráfica (componentes de importación, selector de FPS, visor de saves).
-  - `engine/`: Orquestación y llamada al runner OpenGMK (`gm8emulator.exe` o enlace dinámico).
-  - `saves/`: Integración con la lógica atómica de guardado y backups automáticos.
-  - `importer/`: Extracción y validación de archivos `.zip` o carpetas del juego.
+  - `main.rs`: Entry point del launcher en Windows (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, ventana sin bordes `.with_decorations(false)`).
+  - `ui.rs`: Interfaz principal con sidebar fijo, Hero Banner GPU, Ficha de Entrenador, pacing FPS, pestañas de partidas/importador/shaders/ajustes y ocultación automática (`Visible(false)`) durante el juego.
+  - `ui_widgets.rs`: Componentes vectoriales GPU y animaciones al hover (`draw_poke_emblem`, `window_control_button`, `sidebar_nav_item`, `animated_toggle`, `animated_play_button`, `draw_shader_preview`).
+  - `runner.rs`: Supervisor en segundo plano del motor OpenGMK (`bin/gm8emulator.exe`) sin consola CMD (`0x08000000`).
+  - `saves.rs`: Detección de `.sav` y copias de seguridad atómicas SHA-256 en `/backups`.
+  - `importer.rs` & `cache.rs`: Extracción segura de archivos `.zip` hacia `/game` y caché CRC32 para arranque instantáneo.
+  - `mods_manager.rs` & `config.rs`: Generación de `game/mods/` (`crt/mod.ini`, `gameboy/mod.ini`) y persistencia en `launcher_config.json`.
+- `crates/reloaded-cleanroom/`: Lógica cleanroom compartida (guardados atómicos, SHA-256 y utilidades).
+- `docs/`: Respaldo de reglas globales (`GEMINI.global.md`) y reglas del motor (`GEMINI.engine.md`).
 
 ## 3. Convenciones Locales
-- **Cero dependencias pesadas:** Prohibido Electron, WebView2 o runtimes web. Mantener binario único nativo y ligero (< 25 MB RAM).
-- **Integridad de saves:** Antes de lanzar el juego, generar un backup con snapshot y timestamp en el directorio de partidas.
-- **Rutas seguras:** Manejar rutas de Windows con `PathBuf` canónico, evitando fallos por espacios o caracteres especiales.
+- **Cero dependencias pesadas:** Prohibido Electron, WebView2 o runtimes web. Mantener binario único nativo en Rust con repintado bajo demanda (0% CPU/GPU al ocultarse jugando).
+- **Cero emojis rotos:** Todo indicador de estado, control de ventana (`─`, `✕`) y emblema debe dibujarse con geometría vectorial (`egui::Painter`) y tipografía nativa (`Segoe UI`).
+- **Clean-room estricto:** Nunca subir `game/`, `.zip`, `.7z`, `.sav`, `backups/`, `bin/*.exe` ni `*.exe` al repositorio Git; los ejecutables compilados se distribuyen vía GitHub Releases.
+- **Integridad de saves:** Antes de lanzar el juego, generar un backup atómico con snapshot y timestamp en `/backups`.
 
-## 4. Comandos de Validación
-- `cargo check`: Chequeo rápido de tipos en 1 segundo.
+## 4. Comandos de Validación y Empaquetado
+- `cargo check`: Chequeo rápido incremental de tipos (~1s).
+- `cargo build`: Compilación `dev` rápida (~7.8s incremental tras cambios de UI).
 - `cargo clippy -- -D warnings`: Linter de calidad de código Rust.
-- `cargo build --release`: Generación del ejecutable `.exe` optimizado para Windows 64-bit.
+- `cargo build --release`: Generación del ejecutable `.exe` optimizado (`lto = "off"`, `codegen-units = 16`, `strip = true`) únicamente para empaquetado final.
 - `cargo test`: Pruebas de importación, validación de assets y gestión de saves.
 
-## 5. Rendimiento y Velocidad de Desarrollo
-- **Validación instantánea:** Usar exclusivamente `cargo check` incremental durante el desarrollo; reservar `cargo build --release` para empaquetados finales.
-- **Procesos desacoplados:** Jamás dejar procesos GUI interactivos bloqueando la terminal del agente. Usar `Start-Process` independiente.
+## 5. Rendimiento y Reglas Operativas
+- **Validación instantánea:** Usar `cargo check` o `cargo build` (`dev`) durante desarrollo; reservar `--release` para generar el `.exe` distribuible.
+- **Procesos desacoplados:** Jamás correr GUIs interactivas bloqueando la terminal; usar `Start-Process` independiente.
