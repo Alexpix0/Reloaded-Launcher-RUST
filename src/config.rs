@@ -22,6 +22,7 @@ impl FpsMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn display_label(&self) -> &'static str {
         match self {
             FpsMode::Native30 => "30 FPS (Original GM8)",

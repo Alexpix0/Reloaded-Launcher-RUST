@@ -1,5 +1,7 @@
 use crate::config::LauncherConfig;
 use crate::importer::GameImporter;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -7,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum RunnerStatus {
     Idle,
     Starting,
@@ -15,6 +18,7 @@ pub enum RunnerStatus {
     Crashed { exit_code: i32, error_summary: String },
 }
 
+#[derive(Debug, Clone)]
 pub enum RunnerEvent {
     Started(u32),
     Exited(i32, Duration),
@@ -51,33 +55,36 @@ impl EngineSupervisor {
         self.last_log.as_deref()
     }
 
-    /// Actualiza el estado leyendo los eventos del canal asíncrono
-    pub fn poll_events(&mut self) {
+    /// Actualiza el estado leyendo los eventos del canal asíncrono y los devuelve
+    pub fn poll_events(&mut self) -> Vec<RunnerEvent> {
+        let mut events = Vec::new();
         if let Some(ref rx) = self.event_rx {
             while let Ok(event) = rx.try_recv() {
-                match event {
+                match &event {
                     RunnerEvent::Started(pid) => {
                         self.status = RunnerStatus::Running {
-                            pid,
+                            pid: *pid,
                             started_at: Instant::now(),
                         };
                     }
                     RunnerEvent::Exited(code, dur) => {
                         self.status = RunnerStatus::Finished {
-                            exit_code: code,
-                            duration: dur,
+                            exit_code: *code,
+                            duration: *dur,
                         };
                     }
                     RunnerEvent::Crashed(code, summary) => {
                         self.last_log = Some(summary.clone());
                         self.status = RunnerStatus::Crashed {
-                            exit_code: code,
-                            error_summary: summary,
+                            exit_code: *code,
+                            error_summary: summary.clone(),
                         };
                     }
                 }
+                events.push(event);
             }
         }
+        events
     }
 
     /// Localiza el binario ejecutable de OpenGMK (gm8emulator.exe)
@@ -111,6 +118,12 @@ impl EngineSupervisor {
         };
 
         let mut cmd = Command::new(&runner_exe);
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW: Evita que aparezca la ventana negra de consola CMD
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.arg(&game_file);
 
         if let Some(render_mode) = config.fps_mode.to_arg() {
