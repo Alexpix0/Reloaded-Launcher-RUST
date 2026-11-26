@@ -378,26 +378,29 @@ impl LauncherApp {
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !game_ok {
-                        if action_pill_button(ui, "Ir a Importar .ZIP", true).clicked() {
-                            self.current_tab = Tab::Files;
-                        }
-                    } else {
-                        let ready = game_ok && runner_found;
-                        let (badge_bg, badge_border, badge_fg, badge_txt) = if ready {
-                            (Color32::from_rgb(18, 62, 42), Color32::from_rgb(34, 197, 94), Color32::from_rgb(187, 247, 208), "LISTO PARA JUGAR")
+                    ui.vertical(|ui| {
+                        ui.add_space(22.0);
+                        if !game_ok {
+                            if action_pill_button(ui, "Ir a Importar .ZIP", true).clicked() {
+                                self.current_tab = Tab::Files;
+                            }
                         } else {
-                            (Color32::from_rgb(68, 22, 26), Color32::from_rgb(239, 68, 68), Color32::from_rgb(254, 202, 202), "FALTA RUNNER")
-                        };
-                        egui::Frame::none()
-                            .fill(badge_bg)
-                            .stroke(Stroke::new(1.0_f32, badge_border))
-                            .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(badge_txt).size(10.5).color(badge_fg).strong());
-                            });
-                    }
+                            let ready = game_ok && runner_found;
+                            let (badge_bg, badge_border, badge_fg, badge_txt) = if ready {
+                                (Color32::from_rgb(18, 62, 42), Color32::from_rgb(34, 197, 94), Color32::from_rgb(187, 247, 208), "LISTO PARA JUGAR")
+                            } else {
+                                (Color32::from_rgb(68, 22, 26), Color32::from_rgb(239, 68, 68), Color32::from_rgb(254, 202, 202), "FALTA RUNNER")
+                            };
+                            egui::Frame::none()
+                                .fill(badge_bg)
+                                .stroke(Stroke::new(1.0_f32, badge_border))
+                                .rounding(egui::Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(badge_txt).size(10.5).color(badge_fg).strong());
+                                });
+                        }
+                    });
                 });
             });
         });
@@ -409,13 +412,13 @@ impl LauncherApp {
         self.draw_hero_banner(ui, game_ok, &game_exe, runner_found);
         ui.add_space(12.0);
 
-        // Fila simétrica de 2 columnas (50% / 50%)
+        // Fila simétrica de 2 columnas (50% / 50%) con altura fija compacta para dejar el botón Play siempre visible
         let active_save = self.saves.iter().max_by_key(|s| s.last_modified).cloned();
         ui.columns(2, |cols| {
             // Columna Izquierda: Ficha de Entrenador y Caché
             Self::card_frame().show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
-                ui.set_min_height(182.0);
+                ui.set_height(192.0);
 
                 section_kicker(ui, "FICHA DE ENTRENADOR", ACCENT_CYAN);
                 ui.add_space(8.0);
@@ -452,7 +455,7 @@ impl LauncherApp {
                             .monospace()
                             .color(TEXT_MUTED),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if action_pill_button(ui, "Respaldar", false).clicked() {
                             let backups_dir = PathBuf::from("backups");
@@ -472,6 +475,7 @@ impl LauncherApp {
                             self.current_tab = Tab::Saves;
                         }
                     });
+                    ui.add_space(10.0);
                 } else {
                     ui.horizontal(|ui| {
                         status_dot(ui, ACCENT_GOLD);
@@ -483,25 +487,24 @@ impl LauncherApp {
                             .size(12.0)
                             .color(TEXT_SECONDARY),
                     );
+                    ui.add_space(34.0);
                 }
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.horizontal(|ui| {
-                        status_dot(ui, if self.cache.is_validated { ACCENT_GREEN } else { ACCENT_GOLD });
-                        let cache_txt = if self.cache.is_validated {
-                            format!("Caché CRC32 lista ({} recursos)", self.cache.asset_count)
-                        } else {
-                            "Caché CRC32: verificación en próximo inicio".to_string()
-                        };
-                        ui.label(RichText::new(cache_txt).size(11.0).color(TEXT_MUTED));
-                    });
+                ui.horizontal(|ui| {
+                    status_dot(ui, if self.cache.is_validated { ACCENT_GREEN } else { ACCENT_GOLD });
+                    let cache_txt = if self.cache.is_validated {
+                        format!("Caché CRC32 lista ({} recursos)", self.cache.asset_count)
+                    } else {
+                        "Caché CRC32: verificación en próximo inicio".to_string()
+                    };
+                    ui.label(RichText::new(cache_txt).size(11.0).color(TEXT_MUTED));
                 });
             });
 
             // Columna Derecha: Pacing y Shaders Rápidos
             Self::card_frame().show(&mut cols[1], |ui| {
                 ui.set_width(ui.available_width());
-                ui.set_min_height(182.0);
+                ui.set_height(192.0);
 
                 section_kicker(ui, "RENDIMIENTO OPEN GMK", ACCENT_GOLD);
                 ui.add_space(8.0);
@@ -531,20 +534,19 @@ impl LauncherApp {
                     let _ = self.config.save();
                 }
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.horizontal(|ui| {
-                        let shader_label = match (self.config.crt_enabled, self.config.gb_enabled) {
-                            (true, true) => "Filtros activos: CRT + Game Boy DMG",
-                            (true, false) => "Filtro activo: CRT Retro",
-                            (false, true) => "Filtro activo: Game Boy DMG",
-                            (false, false) => "Filtros visuales: Desactivados",
-                        };
-                        ui.label(RichText::new(shader_label).size(11.0).color(TEXT_MUTED));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_pill_button(ui, "Configurar", false).clicked() {
-                                self.current_tab = Tab::Shaders;
-                            }
-                        });
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    let shader_label = match (self.config.crt_enabled, self.config.gb_enabled) {
+                        (true, true) => "Filtros: CRT + DMG",
+                        (true, false) => "Filtro: CRT Retro",
+                        (false, true) => "Filtro: Game Boy DMG",
+                        (false, false) => "Filtros: Desactivados",
+                    };
+                    ui.label(RichText::new(shader_label).size(11.0).color(TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_pill_button(ui, "Configurar", false).clicked() {
+                            self.current_tab = Tab::Shaders;
+                        }
                     });
                 });
             });
