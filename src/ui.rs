@@ -1540,6 +1540,66 @@ impl LauncherApp {
                 }
             });
         });
+
+        ui.add_space(12.0);
+
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "PAQUETE ONLINE / LAN (PARA JUEGO ORIGINAL)", p.accent_green);
+            ui.add_space(6.0);
+            let game_dir = if self.config.game_path.is_file() {
+                self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
+            } else {
+                self.config.game_path.clone()
+            };
+            let has_pack = game_dir.join("online.paquete").is_file();
+            let has_world = game_dir.join("data/text/mundo.txt").is_file();
+            ui.label(
+                RichText::new(format!(
+                    "Estado: online.paquete [{}] • mundo.txt [{}] (si tu laptop ya lo tiene, la Sala LAN lo envía sin internet al PC de tu pareja)",
+                    if has_pack { "OK" } else { "Falta" },
+                    if has_world { "OK" } else { "Falta" }
+                ))
+                .size(12.0)
+                .color(if has_pack { p.accent_green } else { p.text_secondary }),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if action_pill_button(ui, "Importar archivo Online (.paquete / .txt / .sf2)...", false, p).clicked() {
+                    if let Some(src) = rfd::FileDialog::new()
+                        .add_filter("Archivos Online", &["paquete", "txt", "sf2"])
+                        .pick_file()
+                    {
+                        match online_sync::import_local_online_file(&src, &self.config.game_path) {
+                            Ok(msg) => self.notify(msg, false),
+                            Err(e) => self.notify(e, true),
+                        }
+                    }
+                }
+                if action_pill_button(ui, "Descargar Pack Online (SHA-256)", true, p).clicked() {
+                    online_sync::sync_online_pack_to_game(
+                        self.config.game_path.clone(),
+                        Arc::clone(&self.online_pack_state),
+                    );
+                }
+            });
+
+            if let Ok(st) = self.online_pack_state.lock() {
+                match &*st {
+                    OnlinePackSyncState::Idle => {}
+                    OnlinePackSyncState::Syncing(m) => {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                        ui.label(RichText::new(m).size(11.5).color(p.accent_secondary));
+                    }
+                    OnlinePackSyncState::Done(m) => {
+                        ui.label(RichText::new(m).size(11.5).color(p.accent_green).strong());
+                    }
+                    OnlinePackSyncState::Error(e) => {
+                        ui.label(RichText::new(e).size(11.5).color(p.accent_red));
+                    }
+                }
+            }
+        });
     }
 
     fn render_shaders_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
@@ -2149,10 +2209,16 @@ impl LauncherApp {
                     ui.add(egui::TextEdit::singleline(&mut self.lan_port_input).desired_width(64.0));
                     if action_pill_button(ui, "Iniciar Sala LAN (1-Click)", true, p).clicked() {
                         let port = self.lan_port_input.trim().parse::<u16>().unwrap_or(DEFAULT_LAN_PORT);
+                        let gdir = if self.config.game_path.is_file() {
+                            self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
+                        } else {
+                            self.config.game_path.clone()
+                        };
                         match LanServerHandle::start(
                             port,
                             self.config.online.room.clone(),
                             self.config.online.name.clone(),
+                            Some(gdir),
                             true,
                         ) {
                             Ok(handle) => {
@@ -2211,7 +2277,24 @@ impl LauncherApp {
                                 self.config.online.room = rm.room.clone();
                                 let _ = self.config.save();
                                 let _ = self.config.online.write_to_game_dir(&self.config.game_path);
-                                self.notify(format!("Conectado a sala de {} ({}).", rm.host_name, rm.addr), false);
+
+                                let gdir = if self.config.game_path.is_file() {
+                                    self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
+                                } else {
+                                    self.config.game_path.clone()
+                                };
+                                if !gdir.join("online.paquete").is_file() || !gdir.join("data/text/mundo.txt").is_file() {
+                                    match lan_server::fetch_online_assets_from_lan(&rm.addr, &self.config.game_path) {
+                                        Ok(transfer_msg) => {
+                                            self.notify(format!("Unido a {} — {}", rm.host_name, transfer_msg), false);
+                                        }
+                                        Err(e) => {
+                                            self.notify(format!("Unido a {}, aviso pack LAN: {}", rm.host_name, e), true);
+                                        }
+                                    }
+                                } else {
+                                    self.notify(format!("Conectado a sala de {} ({}).", rm.host_name, rm.addr), false);
+                                }
                             }
                         });
                     }

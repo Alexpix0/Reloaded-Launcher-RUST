@@ -170,6 +170,41 @@ pub fn open_lan_firewall_ports(_tcp_port: u16, _udp_port: u16) -> Result<String,
     Ok("No requerido fuera de Windows.".to_string())
 }
 
+/// Importa manualmente `online.paquete`, `mundo.txt` o `musica.sf2` a la carpeta del juego.
+pub fn import_local_online_file(src: &Path, game_path: &Path) -> Result<String, String> {
+    let game_dir = if game_path.is_file() {
+        game_path.parent().unwrap_or_else(|| Path::new("."))
+    } else {
+        game_path
+    };
+    let fname = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let dest = if fname.ends_with(".paquete") || fname == "online.paquete" {
+        game_dir.join("online.paquete")
+    } else if fname == "mundo.txt" || fname.ends_with(".txt") {
+        let txt_dir = game_dir.join("data").join("text");
+        fs::create_dir_all(&txt_dir).map_err(|e| format!("Error creando data/text: {}", e))?;
+        txt_dir.join("mundo.txt")
+    } else if fname.ends_with(".sf2") {
+        game_dir.join("musica.sf2")
+    } else {
+        return Err("Formato no reconocido. Selecciona online.paquete, mundo.txt o musica.sf2.".to_string());
+    };
+
+    let bytes = fs::read(src).map_err(|e| format!("No se pudo leer {:?}: {}", src, e))?;
+    crate::saves::atomic_write_file(&dest, &bytes)
+        .map_err(|e| format!("Error guardando {:?}: {}", dest, e))?;
+    Ok(format!(
+        "Importado {} ({:.1} KB).",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("archivo"),
+        bytes.len() as f64 / 1024.0
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

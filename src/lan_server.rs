@@ -3,8 +3,10 @@
 //! Opera 100% offline usando el protocolo de texto plano ROZ/Zibelan (`reloaded-cleanroom`).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -48,6 +50,7 @@ struct ServerShared {
     next_req_id: AtomicU64,
     host_name: Mutex<String>,
     default_room: Mutex<String>,
+    game_dir: Option<PathBuf>,
     peers: Mutex<HashMap<u64, PeerConn>>,
     pending_reqs: Mutex<HashMap<u64, (u64, u64)>>, // req_id -> (sender_id, target_id)
     logs: Mutex<VecDeque<String>>,
@@ -93,7 +96,13 @@ pub struct LanServerHandle {
 
 impl LanServerHandle {
     /// Inicia el servidor Relay LAN en `0.0.0.0:<port>` (o `127.0.0.1:0` en tests si `enable_udp == false`).
-    pub fn start(port: u16, room: String, host_name: String, enable_udp: bool) -> Result<Self, String> {
+    pub fn start(
+        port: u16,
+        room: String,
+        host_name: String,
+        game_dir: Option<PathBuf>,
+        enable_udp: bool,
+    ) -> Result<Self, String> {
         let bind_addr = if port == 0 {
             "127.0.0.1:0".to_string()
         } else {
@@ -115,6 +124,7 @@ impl LanServerHandle {
             next_req_id: AtomicU64::new(1),
             host_name: Mutex::new(host_name),
             default_room: Mutex::new(room.clone()),
+            game_dir,
             peers: Mutex::new(HashMap::new()),
             pending_reqs: Mutex::new(HashMap::new()),
             logs: Mutex::new(VecDeque::new()),
@@ -368,6 +378,34 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
                             .unwrap_or_else(|_| "WLIST 0".to_string());
                         shared.send_line_to(id, &summary);
                     }
+                    "GET_PACK" => {
+                        let sent = shared
+                            .game_dir
+                            .as_ref()
+                            .map(|d| d.join("online.paquete"))
+                            .and_then(|p| fs::read(p).ok())
+                            .map(|bytes| send_blob(&write_stream, "PACK_OK", &bytes))
+                            .unwrap_or(false);
+                        if !sent {
+                            let mut w = &write_stream;
+                            let _ = w.write_all(b"PACK_MISSING\n");
+                            let _ = w.flush();
+                        }
+                    }
+                    "GET_WORLD" => {
+                        let sent = shared
+                            .game_dir
+                            .as_ref()
+                            .map(|d| d.join("data/text/mundo.txt"))
+                            .and_then(|p| fs::read(p).ok())
+                            .map(|bytes| send_blob(&write_stream, "WORLD_OK", &bytes))
+                            .unwrap_or(false);
+                        if !sent {
+                            let mut w = &write_stream;
+                            let _ = w.write_all(b"WORLD_MISSING\n");
+                            let _ = w.flush();
+                        }
+                    }
                     "WEND" | "BYE" => break,
                     _ => {
                         // Retransmitir mensajes genéricos (MSG/IN/SUM) dentro de la sala
@@ -393,6 +431,81 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
         }
         shared.broadcast_room(&joined_room, id, &format!("WDEL {}", id));
         shared.push_log(format!("Jugador #{} salió de '{}'.", id, joined_room));
+    }
+}
+
+fn send_blob(mut stream: &TcpStream, tag: &str, bytes: &[u8]) -> bool {
+    let header = format!("{} {}\n", tag, bytes.len());
+    stream.write_all(header.as_bytes()).is_ok()
+        && stream.write_all(bytes).is_ok()
+        && stream.flush().is_ok()
+}
+
+fn fetch_one_blob(reader: &mut BufReader<TcpStream>, stream: &mut TcpStream, cmd: &str, ok_tag: &str) -> Result<Option<Vec<u8>>, String> {
+    stream
+        .write_all(format!("{}\n", cmd).as_bytes())
+        .map_err(|e| format!("Error enviando {}: {}", cmd, e))?;
+    let _ = stream.flush();
+
+    let mut header = String::new();
+    reader
+        .read_line(&mut header)
+        .map_err(|e| format!("Error leyendo respuesta de {}: {}", cmd, e))?;
+    let trimmed = header.trim();
+    if let Some(rest) = trimmed.strip_prefix(&format!("{} ", ok_tag)) {
+        let len = rest
+            .parse::<usize>()
+            .map_err(|_| format!("Tamaño inválido para {}: {}", ok_tag, rest))?;
+        if len > 64 * 1024 * 1024 {
+            return Err("Archivo LAN excede límite de 64 MB.".to_string());
+        }
+        let mut data = vec![0u8; len];
+        reader
+            .read_exact(&mut data)
+            .map_err(|e| format!("Transferencia incompleta {}: {}", ok_tag, e))?;
+        return Ok(Some(data));
+    }
+    Ok(None)
+}
+
+/// Descarga `online.paquete` y `data/text/mundo.txt` directo desde el host de la Sala LAN (sin internet).
+pub fn fetch_online_assets_from_lan(server_addr: &str, game_path: &Path) -> Result<String, String> {
+    let addr: SocketAddr = server_addr
+        .trim()
+        .to_socket_addrs()
+        .map_err(|e| format!("Dirección LAN inválida '{}': {}", server_addr, e))?
+        .next()
+        .ok_or_else(|| "Sin dirección IP válida.".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("No se pudo conectar a {}: {}", addr, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+
+    let game_dir = if game_path.is_file() {
+        game_path.parent().unwrap_or_else(|| Path::new("."))
+    } else {
+        game_path
+    };
+
+    let mut got = Vec::new();
+    if let Some(pack_bytes) = fetch_one_blob(&mut reader, &mut stream, "GET_PACK", "PACK_OK")? {
+        crate::saves::atomic_write_file(&game_dir.join("online.paquete"), &pack_bytes)
+            .map_err(|e| format!("Error guardando online.paquete: {}", e))?;
+        got.push("online.paquete");
+    }
+    if let Some(world_bytes) = fetch_one_blob(&mut reader, &mut stream, "GET_WORLD", "WORLD_OK")? {
+        let txt_dir = game_dir.join("data").join("text");
+        let _ = fs::create_dir_all(&txt_dir);
+        crate::saves::atomic_write_file(&txt_dir.join("mundo.txt"), &world_bytes)
+            .map_err(|e| format!("Error guardando mundo.txt: {}", e))?;
+        got.push("mundo.txt");
+    }
+    let _ = stream.write_all(b"BYE\n");
+
+    if got.is_empty() {
+        Ok("El host LAN no tenía online.paquete adicional (conectado igualmente).".to_string())
+    } else {
+        Ok(format!("Recibido por LAN sin internet: {}.", got.join(" + ")))
     }
 }
 
@@ -515,7 +628,7 @@ mod tests {
 
     #[test]
     fn lan_relay_two_clients_sync_position_and_disconnect() {
-        let srv = LanServerHandle::start(0, "mundo".to_string(), "Alex".to_string(), false).unwrap();
+        let srv = LanServerHandle::start(0, "mundo".to_string(), "Alex".to_string(), None, false).unwrap();
         let addr: SocketAddr = format!("127.0.0.1:{}", srv.port).parse().unwrap();
 
         let mut c1 = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
@@ -548,5 +661,26 @@ mod tests {
         let mut wdel_line = String::new();
         r2.read_line(&mut wdel_line).unwrap();
         assert_eq!(wdel_line.trim(), "WDEL 1");
+    }
+
+    #[test]
+    fn lan_server_transfers_pack_and_world_to_client() {
+        let base = std::env::temp_dir().join("reloaded_lan_pack_test");
+        let host_dir = base.join("host");
+        let client_dir = base.join("client");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(host_dir.join("data/text")).unwrap();
+        fs::create_dir_all(&client_dir).unwrap();
+
+        fs::write(host_dir.join("online.paquete"), b"FAKE_PAQUETE_12345").unwrap();
+        fs::write(host_dir.join("data/text/mundo.txt"), b"mundo=1").unwrap();
+
+        let srv = LanServerHandle::start(0, "mundo".to_string(), "Alex".to_string(), Some(host_dir), false).unwrap();
+        let msg = fetch_online_assets_from_lan(&format!("127.0.0.1:{}", srv.port), &client_dir).unwrap();
+        assert!(msg.contains("online.paquete"));
+        assert_eq!(fs::read(client_dir.join("online.paquete")).unwrap(), b"FAKE_PAQUETE_12345");
+        assert_eq!(fs::read(client_dir.join("data/text/mundo.txt")).unwrap(), b"mundo=1");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
