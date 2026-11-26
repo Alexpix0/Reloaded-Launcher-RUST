@@ -1,7 +1,9 @@
 use crate::cache::AssetCache;
 use crate::config::{FpsMode, LauncherConfig, ProcessPriority, ThemePreset};
+use crate::controls::{self, ControlBinding, GamepadMonitor, VALID_TARGET_KEYS};
 use crate::importer::{GameImporter, ImportProgress};
 use crate::mods_manager::{CustomModInfo, ModsManager};
+use crate::online_diag;
 use crate::runner::{EngineSupervisor, RunnerEvent, RunnerStatus};
 use crate::saves::{BackupFileInfo, SaveFileInfo, SaveManager};
 use crate::stats::{append_audit_log, format_duration, LauncherStats};
@@ -11,6 +13,9 @@ use crate::ui_widgets::{
     draw_poke_emblem, draw_shader_preview_split, section_kicker, sidebar_nav_item, status_dot,
     window_control_button, SidebarIcon, ThemePalette, WindowControlKind,
 };
+use crate::updater::{self, UpdateState};
+use crate::win_tray::imp::SystemTray;
+use crate::win_tray::TrayAction;
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, RichText, Stroke, Vec2};
 use reloaded_cleanroom::team::{decode as decode_team, DecodeOptions};
 use std::path::PathBuf;
@@ -54,6 +59,14 @@ enum SavesSubTab {
     BackupsHistory,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum SettingsSubTab {
+    EngineAndTheme,
+    GamepadAndControls,
+    OnlineCleanroom,
+    Updates,
+}
+
 enum PendingConfirm {
     RestoreBackup {
         backup_path: PathBuf,
@@ -78,8 +91,13 @@ pub struct LauncherApp {
     cache: AssetCache,
     stats: LauncherStats,
     supervisor: EngineSupervisor,
+    tray: SystemTray,
+    gamepad_monitor: GamepadMonitor,
+    control_bindings: Vec<ControlBinding>,
+    update_state: Arc<Mutex<UpdateState>>,
     current_tab: Tab,
     saves_subtab: SavesSubTab,
+    settings_subtab: SettingsSubTab,
     saves: Vec<SaveFileInfo>,
     backups: Vec<BackupFileInfo>,
     custom_mods: Vec<CustomModInfo>,
@@ -97,6 +115,9 @@ pub struct LauncherApp {
     def2_type_idx: Option<usize>,
     last_team_report: Option<String>,
     dir_manifest_summary: Option<(usize, String)>,
+    net_probe_host: String,
+    net_probe_port: String,
+    net_probe_result: Option<(String, bool)>,
 }
 
 impl LauncherApp {
@@ -129,15 +150,22 @@ impl LauncherApp {
         let saves = SaveManager::scan_saves(&config.game_path);
         let backups = SaveManager::scan_backups(&config.backups_dir);
         let custom_mods = ModsManager::scan_custom_mods(&config.game_path);
+        let control_bindings = controls::load_bindings(&config.game_path);
         let current_tab = Tab::from_u8(config.last_tab);
+        let tray = SystemTray::start(cc.egui_ctx.clone());
 
         Self {
             config,
             cache,
             stats,
             supervisor: EngineSupervisor::new(),
+            tray,
+            gamepad_monitor: GamepadMonitor::new(),
+            control_bindings,
+            update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             current_tab,
             saves_subtab: SavesSubTab::ActiveSlots,
+            settings_subtab: SettingsSubTab::EngineAndTheme,
             saves,
             backups,
             custom_mods,
@@ -150,11 +178,14 @@ impl LauncherApp {
             emblem_angle: 0.0,
             emblem_spin_until: 0.0,
             show_type_chart: false,
-            atk_type_idx: 1, // Fuego por defecto
-            def1_type_idx: 3, // Planta
-            def2_type_idx: Some(16), // Acero
+            atk_type_idx: 1,
+            def1_type_idx: 3,
+            def2_type_idx: Some(16),
             last_team_report: None,
             dir_manifest_summary: None,
+            net_probe_host: "127.0.0.1".to_string(),
+            net_probe_port: "7777".to_string(),
+            net_probe_result: None,
         }
     }
 
@@ -286,14 +317,14 @@ impl LauncherApp {
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
 
-            if ext == "zip" {
+            if ext == "zip" || ext == "7z" {
                 if self.current_tab == Tab::Shaders {
                     match GameImporter::extract_mod_zip(&path, &self.config.game_path) {
                         Ok(n) => {
                             self.refresh_all();
                             self.notify(format!("Pack de mod extraído en game/mods ({} archivos).", n), false);
                         }
-                        Err(e) => self.notify(format!("Error extrayendo mod .zip: {}", e), true),
+                        Err(e) => self.notify(format!("Error extrayendo mod: {}", e), true),
                     }
                 } else {
                     self.switch_tab(Tab::Files);
@@ -301,7 +332,7 @@ impl LauncherApp {
                         path,
                         self.config.game_path.clone(),
                     ));
-                    self.notify("Extrayendo .zip en segundo plano...", false);
+                    self.notify(format!("Extrayendo .{} en segundo plano...", ext), false);
                 }
             } else if ext == "sav" {
                 let target_slot = self.clone_target_slot.clamp(1, 10);
@@ -316,7 +347,7 @@ impl LauncherApp {
             } else if ext == "team" {
                 self.inspect_team_file(&path);
             } else {
-                self.notify("Formato no soportado al arrastrar (usa .zip, .sav o .team).", true);
+                self.notify("Formato no soportado al arrastrar (usa .zip, .7z, .sav o .team).", true);
             }
         }
     }
@@ -344,7 +375,7 @@ impl LauncherApp {
         }
     }
 
-    fn create_desktop_shortcut(&mut self) {
+    fn create_desktop_shortcut(&mut self, direct_play: bool) {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -356,22 +387,48 @@ impl LauncherApp {
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| ".".to_string());
+
+            let (shortcut_name, args, icon_path) = if direct_play {
+                let (_, game_exe) = GameImporter::check_game_folder(&self.config.game_path);
+                let icon_src = game_exe
+                    .map(|p| p.canonicalize().unwrap_or(p))
+                    .unwrap_or_else(|| exe_path.clone());
+                ("Pokemon Reloaded.lnk", "--play", icon_src)
+            } else {
+                ("Pokemon Reloaded Launcher.lnk", "", exe_path.clone())
+            };
+
             let script = format!(
                 "$ws = New-Object -ComObject WScript.Shell; \
-                 $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\Pokemon Reloaded Launcher.lnk'); \
+                 $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\{}'); \
                  $s.TargetPath = '{}'; \
+                 $s.Arguments = '{}'; \
                  $s.WorkingDirectory = '{}'; \
-                 $s.Description = 'Pokemon Reloaded Launcher (OpenGMK 64-bit)'; \
+                 $s.IconLocation = '{},0'; \
+                 $s.Description = 'Pokemon Reloaded (OpenGMK 64-bit)'; \
                  $s.Save()",
+                shortcut_name,
                 exe_path.to_string_lossy().replace('\'', "''"),
-                work_dir.replace('\'', "''")
+                args,
+                work_dir.replace('\'', "''"),
+                icon_path
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .replace('\'', "''")
             );
             let res = std::process::Command::new("powershell")
                 .args(["-NoProfile", "-Command", &script])
                 .creation_flags(0x08000000)
                 .status();
             match res {
-                Ok(st) if st.success() => self.notify("Acceso directo creado en el Escritorio.", false),
+                Ok(st) if st.success() => self.notify(
+                    if direct_play {
+                        "Acceso 'Pokemon Reloaded' (inicio directo + icono original) creado."
+                    } else {
+                        "Acceso directo del Launcher creado en el Escritorio."
+                    },
+                    false,
+                ),
                 _ => self.notify("No se pudo crear el acceso directo en el Escritorio.", true),
             }
         }
@@ -381,6 +438,34 @@ impl LauncherApp {
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let palette = ThemePalette::from_preset(self.config.theme);
+
+        // 0. Acciones de bandeja del sistema (System Tray ^)
+        let (game_ok, _) = GameImporter::check_game_folder(&self.config.game_path);
+        let runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+        let is_running_now = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
+        for tray_act in self.tray.poll_actions() {
+            match tray_act {
+                TrayAction::ShowLauncher => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::LaunchGame => {
+                    if !is_running_now && game_ok && runner_found {
+                        self.launch_game();
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                TrayAction::KillGame => {
+                    let _ = self.supervisor.terminate_running();
+                }
+                TrayAction::ExitLauncher => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
 
         // 1. Eventos del supervisor de OpenGMK
         for event in self.supervisor.poll_events() {
@@ -446,6 +531,19 @@ impl eframe::App for LauncherApp {
 
         if matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+
+        // 2b. Sondeo en vivo de mando cuando estamos en Mando y Controles
+        if self.current_tab == Tab::Settings && self.settings_subtab == SettingsSubTab::GamepadAndControls {
+            self.gamepad_monitor.poll_live();
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+
+        // 2c. Repintado mientras consulta/descarga actualización
+        if let Ok(g) = self.update_state.lock() {
+            if matches!(*g, UpdateState::Checking | UpdateState::Downloading) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
         }
 
         // 3. Animación de giro del emblema al hacer clic
@@ -556,10 +654,14 @@ impl eframe::App for LauncherApp {
                         }
                         ui.add_space(2.0);
                         if window_control_button(ui, WindowControlKind::Minimize, is_maximized)
-                            .on_hover_text("Minimizar")
+                            .on_hover_text(if self.config.minimize_to_tray { "Ocultar en bandeja (^)" } else { "Minimizar" })
                             .clicked()
                         {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            if self.config.minimize_to_tray {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
                         }
                     });
                 });
@@ -654,7 +756,7 @@ impl eframe::App for LauncherApp {
                                     }
                                 }
                             }
-                            ui.label(RichText::new("v0.3.0  •  Ctrl+Enter iniciar").size(10.0).color(palette.text_muted));
+                            ui.label(RichText::new("v0.4.0  •  Ctrl+Enter iniciar").size(10.0).color(palette.text_muted));
                         });
                 });
             });
@@ -1294,10 +1396,10 @@ impl LauncherApp {
     fn render_files_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "IMPORTADOR ASÍNCRONO DE ARCHIVOS", p.accent_primary);
+            section_kicker(ui, "IMPORTADOR ASÍNCRONO (.ZIP Y .7Z)", p.accent_primary);
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Extrae tu archivo .zip oficial de Pokémon Reloaded sin congelar el launcher o suéltalo directamente sobre la ventana.")
+                RichText::new("Extrae tu archivo .zip o .7z oficial de Pokémon Reloaded sin congelar el launcher o suéltalo directamente sobre la ventana.")
                     .size(12.5)
                     .color(p.text_secondary),
             );
@@ -1305,49 +1407,67 @@ impl LauncherApp {
 
             if let Some(arc) = &self.async_import {
                 if let Ok(guard) = arc.lock() {
-                    let frac = if guard.total_files > 0 {
-                        guard.done_files as f32 / guard.total_files as f32
+                    let (frac, cap) = if guard.total_files > 0 {
+                        let f = guard.done_files as f32 / guard.total_files as f32;
+                        (
+                            f,
+                            format!(
+                                "Extrayendo {}/{} ({:.0}%) — {}",
+                                guard.done_files,
+                                guard.total_files,
+                                f * 100.0,
+                                guard.current_file
+                            ),
+                        )
                     } else {
-                        0.0
+                        (
+                            0.5,
+                            format!(
+                                "Extrayendo archivo {} — {}",
+                                guard.done_files,
+                                guard.current_file
+                            ),
+                        )
                     };
-                    let cap = format!(
-                        "Extrayendo {}/{} ({:.0}%) — {}",
-                        guard.done_files,
-                        guard.total_files,
-                        frac * 100.0,
-                        guard.current_file
-                    );
                     animated_progress_bar(ui, frac, &cap, p);
                 }
                 ui.add_space(10.0);
             } else {
-                let local_zips: Vec<PathBuf> = std::fs::read_dir(".")
+                let local_archives: Vec<PathBuf> = std::fs::read_dir(".")
                     .map(|rd| {
                         rd.filter_map(|e| e.ok())
                             .map(|e| e.path())
-                            .filter(|p| p.extension().map_or(false, |ext| ext.eq_ignore_ascii_case("zip")))
+                            .filter(|p| {
+                                p.extension().map_or(false, |ext| {
+                                    ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("7z")
+                                })
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
 
-                if let Some(zip_file) = local_zips.first() {
+                for arch in local_archives.iter().take(3) {
                     ui.horizontal(|ui| {
                         status_dot(ui, p.accent_green);
-                        ui.label(RichText::new("ZIP detectado en raíz:").color(p.accent_green).strong());
-                        ui.label(RichText::new(zip_file.file_name().unwrap_or_default().to_string_lossy()).size(12.5).color(p.text_primary));
+                        ui.label(RichText::new(arch.file_name().unwrap_or_default().to_string_lossy()).size(12.5).color(p.text_primary).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action_pill_button(ui, "Extraer en /game", true, p).clicked() {
+                                self.async_import = Some(GameImporter::start_async_zip_extract(
+                                    arch.clone(),
+                                    self.config.game_path.clone(),
+                                ));
+                            }
+                        });
                     });
-                    ui.add_space(6.0);
-                    if action_pill_button(ui, "Extraer e instalar este ZIP", true, p).clicked() {
-                        self.async_import = Some(GameImporter::start_async_zip_extract(
-                            zip_file.clone(),
-                            self.config.game_path.clone(),
-                        ));
-                    }
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                 }
 
-                if action_pill_button(ui, "Seleccionar archivo .ZIP...", false, p).clicked() {
-                    if let Some(file_path) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).pick_file() {
+                ui.add_space(4.0);
+                if action_pill_button(ui, "Seleccionar archivo .ZIP o .7Z...", false, p).clicked() {
+                    if let Some(file_path) = rfd::FileDialog::new()
+                        .add_filter("Archivos comprimidos", &["zip", "7z"])
+                        .pick_file()
+                    {
                         self.async_import = Some(GameImporter::start_async_zip_extract(
                             file_path,
                             self.config.game_path.clone(),
@@ -1516,8 +1636,8 @@ impl LauncherApp {
                         Err(e) => self.notify(format!("Error aplicando shaders: {}", e), true),
                     }
                 }
-                if action_pill_button(ui, "Importar mod .ZIP", false, p).clicked() {
-                    if let Some(zip) = rfd::FileDialog::new().add_filter("Mod Pack ZIP", &["zip"]).pick_file() {
+                if action_pill_button(ui, "Importar mod .ZIP / .7Z", false, p).clicked() {
+                    if let Some(zip) = rfd::FileDialog::new().add_filter("Mod Pack", &["zip", "7z"]).pick_file() {
                         match GameImporter::extract_mod_zip(&zip, &self.config.game_path) {
                             Ok(n) => {
                                 self.custom_mods = ModsManager::scan_custom_mods(&self.config.game_path);
@@ -1537,6 +1657,35 @@ impl LauncherApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &ThemePalette) {
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                if action_pill_button(ui, "General y Motor", self.settings_subtab == SettingsSubTab::EngineAndTheme, p).clicked() {
+                    self.settings_subtab = SettingsSubTab::EngineAndTheme;
+                }
+                if action_pill_button(ui, "Mando y Controles", self.settings_subtab == SettingsSubTab::GamepadAndControls, p).clicked() {
+                    self.gamepad_monitor.refresh_pads();
+                    self.settings_subtab = SettingsSubTab::GamepadAndControls;
+                }
+                if action_pill_button(ui, "Red Clean-Room", self.settings_subtab == SettingsSubTab::OnlineCleanroom, p).clicked() {
+                    self.settings_subtab = SettingsSubTab::OnlineCleanroom;
+                }
+                if action_pill_button(ui, "Actualizaciones", self.settings_subtab == SettingsSubTab::Updates, p).clicked() {
+                    self.settings_subtab = SettingsSubTab::Updates;
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        match self.settings_subtab {
+            SettingsSubTab::EngineAndTheme => self.render_settings_general(ui, ctx, p),
+            SettingsSubTab::GamepadAndControls => self.render_settings_gamepad(ui, p),
+            SettingsSubTab::OnlineCleanroom => self.render_settings_online(ui, p),
+            SettingsSubTab::Updates => self.render_settings_updates(ui, p),
+        }
+    }
+
+    fn render_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &ThemePalette) {
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             section_kicker(ui, "APARIENCIA Y TEMA", p.accent_primary);
@@ -1625,6 +1774,7 @@ impl LauncherApp {
             });
 
             ui.add_space(6.0);
+            animated_toggle(ui, &mut self.config.minimize_to_tray, "Minimizar a bandeja del sistema (^)", None, p);
             animated_toggle(ui, &mut self.config.strict_data_check, "Verificación estricta de integridad (-s)", None, p);
             animated_toggle(ui, &mut self.config.show_console, "Mostrar consola técnica de OpenGMK (debug)", None, p);
             animated_toggle(ui, &mut self.config.remember_window, "Recordar tamaño y última pestaña", None, p);
@@ -1638,7 +1788,7 @@ impl LauncherApp {
             ui.label(RichText::new(format!("Comando: {}", cmd_preview)).size(10.5).monospace().color(p.text_muted));
 
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if action_pill_button(ui, "Guardar configuración", true, p).clicked() {
                     match self.config.save() {
                         Ok(()) => {
@@ -1648,13 +1798,223 @@ impl LauncherApp {
                         Err(e) => self.notify(format!("Error guardando: {}", e), true),
                     }
                 }
-                if action_pill_button(ui, "Acceso directo Escritorio", false, p).clicked() {
-                    self.create_desktop_shortcut();
+                if action_pill_button(ui, "Acceso Launcher", false, p).clicked() {
+                    self.create_desktop_shortcut(false);
+                }
+                if action_pill_button(ui, "Acceso Jugar Directo (Icono original)", false, p).clicked() {
+                    self.create_desktop_shortcut(true);
                 }
                 if action_pill_button(ui, "Restablecer valores", false, p).clicked() {
                     self.pending_confirm = Some(PendingConfirm::ResetSettings);
                 }
             });
+        });
+    }
+
+    fn render_settings_gamepad(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "DETECTOR DE MANDOS EN VIVO (GILRS)", p.accent_green);
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                if self.gamepad_monitor.pads.is_empty() {
+                    status_dot(ui, p.accent_primary);
+                    ui.label(RichText::new("No se detectan mandos conectados (Xbox / PS / Genérico).").size(12.5).color(p.text_secondary));
+                } else {
+                    status_dot(ui, p.accent_green);
+                    let names: Vec<&str> = self.gamepad_monitor.pads.iter().map(|g| g.name.as_str()).collect();
+                    ui.label(RichText::new(format!("Conectado: {}", names.join(", "))).size(12.5).color(p.text_primary).strong());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_pill_button(ui, "Reescanear", false, p).clicked() {
+                        self.gamepad_monitor.refresh_pads();
+                    }
+                });
+            });
+
+            if !self.gamepad_monitor.held_buttons.is_empty() {
+                let held: Vec<String> = self.gamepad_monitor.held_buttons.iter().cloned().collect();
+                ui.label(RichText::new(format!("Botones activos ahora: {}", held.join(" + "))).size(12.0).color(p.accent_secondary).strong());
+            } else if let Some(last) = &self.gamepad_monitor.last_event_label {
+                ui.label(RichText::new(last).size(11.5).color(p.text_muted));
+            } else {
+                ui.label(RichText::new("Pulsa cualquier botón de tu mando para probarlo aquí.").size(11.5).color(p.text_muted));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "REASIGNACIÓN PARA OPENGMK (CONTROLS.CONF)", p.accent_secondary);
+            ui.add_space(4.0);
+            ui.label(RichText::new("Configura qué tecla del juego pulsa cada botón del mando (se pasa automáticamente vía OPENGMK_CONTROLS).").size(11.5).color(p.text_muted));
+            ui.add_space(8.0);
+
+            for b in &mut self.control_bindings {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{:<22}", b.label)).size(12.0).color(p.text_primary));
+                    ui.label(RichText::new(format!("[{}]", b.pad_hint)).size(11.0).color(p.text_muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt(format!("key_map_{}", b.source_vk))
+                            .selected_text(&b.target_key)
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for &k in VALID_TARGET_KEYS {
+                                    ui.selectable_value(&mut b.target_key, k.to_string(), k);
+                                }
+                            });
+                    });
+                });
+                ui.add_space(2.0);
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if action_pill_button(ui, "Guardar controls.conf", true, p).clicked() {
+                    match controls::save_bindings(&self.config.game_path, &self.control_bindings) {
+                        Ok(path) => self.notify(format!("Controles guardados en {}.", path.display()), false),
+                        Err(e) => self.notify(format!("Error guardando controles: {}", e), true),
+                    }
+                }
+                if action_pill_button(ui, "Restablecer predeterminados", false, p).clicked() {
+                    self.control_bindings = controls::default_bindings();
+                    let _ = controls::save_bindings(&self.config.game_path, &self.control_bindings);
+                    self.notify("Controles restablecidos al mapeo estándar.", false);
+                }
+            });
+        });
+    }
+
+    fn render_settings_online(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        let specs = online_diag::get_cleanroom_summary();
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "PROTOCOLO CLEAN-ROOM Y ZIBELAN", p.accent_secondary);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "Módulos activos: WCFG ({} campos) • Trade ({} campos) • Guardia Z063 ({} líneas)",
+                    specs.wcfg_fields, specs.trade_fields, specs.sec_secret_lines
+                ))
+                .size(12.5)
+                .color(p.text_secondary),
+            );
+            ui.label(
+                RichText::new("Todas las pruebas de red son manuales y offline por defecto.")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+            ui.add_space(10.0);
+
+            if action_pill_button(ui, "Ejecutar auto-test Loopback TCP (127.0.0.1)", true, p).clicked() {
+                match online_diag::run_local_loopback_selftest() {
+                    Ok(msg) => {
+                        self.net_probe_result = Some((msg.clone(), false));
+                        self.notify(msg, false);
+                    }
+                    Err(e) => {
+                        self.net_probe_result = Some((e.clone(), true));
+                        self.notify(e, true);
+                    }
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Host:").size(12.0).color(p.text_secondary));
+                ui.add(egui::TextEdit::singleline(&mut self.net_probe_host).desired_width(160.0));
+                ui.label(RichText::new("Puerto:").size(12.0).color(p.text_secondary));
+                ui.add(egui::TextEdit::singleline(&mut self.net_probe_port).desired_width(60.0));
+                if action_pill_button(ui, "Probar latencia TCP", false, p).clicked() {
+                    let port = self.net_probe_port.trim().parse::<u16>().unwrap_or(7777);
+                    match online_diag::probe_tcp_endpoint(&self.net_probe_host, port) {
+                        Ok(msg) => self.net_probe_result = Some((msg, false)),
+                        Err(e) => self.net_probe_result = Some((e, true)),
+                    }
+                }
+            });
+
+            if let Some((msg, is_err)) = &self.net_probe_result {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(msg)
+                        .size(12.0)
+                        .color(if *is_err { p.accent_red } else { p.accent_green })
+                        .strong(),
+                );
+            }
+        });
+    }
+
+    fn render_settings_updates(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "ACTUALIZACIONES (GITHUB RELEASES)", p.accent_primary);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Versión instalada: v{}", env!("CARGO_PKG_VERSION")))
+                    .size(13.5)
+                    .color(p.text_primary)
+                    .strong(),
+            );
+            ui.add_space(8.0);
+
+            let state_snapshot = self.update_state.lock().map(|g| g.clone()).unwrap_or(UpdateState::Idle);
+            match state_snapshot {
+                UpdateState::Idle => {
+                    if action_pill_button(ui, "Buscar actualizaciones en GitHub", true, p).clicked() {
+                        updater::check_latest_release(Arc::clone(&self.update_state));
+                    }
+                }
+                UpdateState::Checking => {
+                    ui.label(RichText::new("Consultando última versión en GitHub...").size(12.5).color(p.accent_secondary));
+                }
+                UpdateState::Downloading => {
+                    ui.label(RichText::new("Descargando e instalando nueva versión...").size(12.5).color(p.accent_primary));
+                }
+                UpdateState::DownloadError(err) => {
+                    ui.label(RichText::new(err).size(12.0).color(p.accent_red));
+                    ui.add_space(6.0);
+                    if action_pill_button(ui, "Reintentar", false, p).clicked() {
+                        updater::check_latest_release(Arc::clone(&self.update_state));
+                    }
+                }
+                UpdateState::Result(Err(err)) => {
+                    ui.label(RichText::new(err).size(12.0).color(p.accent_red));
+                    ui.add_space(6.0);
+                    if action_pill_button(ui, "Reintentar", false, p).clicked() {
+                        updater::check_latest_release(Arc::clone(&self.update_state));
+                    }
+                }
+                UpdateState::Result(Ok(info)) => {
+                    if info.is_newer {
+                        ui.label(RichText::new(format!("Nueva versión disponible: {}", info.tag)).size(14.0).color(p.accent_green).strong());
+                        if !info.notes.trim().is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(&info.notes).size(11.5).color(p.text_secondary));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if let Some(url) = info.exe_download_url {
+                                if action_pill_button(ui, &format!("Descargar e instalar {}", info.tag), true, p).clicked() {
+                                    updater::download_and_install_update(url, Arc::clone(&self.update_state));
+                                }
+                            }
+                            if action_pill_button(ui, "Abrir en navegador", false, p).clicked() {
+                                let _ = std::process::Command::new("explorer").arg(&info.html_url).spawn();
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new(format!("Ya tienes la versión más reciente ({}).", info.tag)).size(12.5).color(p.accent_green));
+                        ui.add_space(6.0);
+                        if action_pill_button(ui, "Comprobar de nuevo", false, p).clicked() {
+                            updater::check_latest_release(Arc::clone(&self.update_state));
+                        }
+                    }
+                }
+            }
         });
     }
 

@@ -145,6 +145,8 @@ pub struct LauncherConfig {
     pub window_size: [f32; 2],
     #[serde(default)]
     pub last_tab: u8,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
 }
 
 impl Default for LauncherConfig {
@@ -173,6 +175,7 @@ impl Default for LauncherConfig {
             remember_window: true,
             window_size: default_window_size(),
             last_tab: 0,
+            minimize_to_tray: true,
         }
     }
 }

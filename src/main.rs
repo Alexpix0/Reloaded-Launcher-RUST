@@ -3,15 +3,19 @@
 mod app_icon;
 mod cache;
 mod config;
+mod controls;
 mod importer;
 mod mods_manager;
+mod online_diag;
 mod runner;
 mod saves;
 mod stats;
 mod type_chart;
 mod ui;
 mod ui_widgets;
+mod updater;
 mod win_icon;
+mod win_tray;
 
 use config::LauncherConfig;
 use eframe::egui::Vec2;

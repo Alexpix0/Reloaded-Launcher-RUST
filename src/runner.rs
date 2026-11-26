@@ -165,6 +165,11 @@ impl EngineSupervisor {
         }
         cmd.arg(game_file);
 
+        let controls_path = crate::controls::controls_conf_path(&config.game_path);
+        if controls_path.is_file() {
+            cmd.env("OPENGMK_CONTROLS", &controls_path);
+        }
+
         if let Some(render_mode) = config.fps_mode.to_arg() {
             cmd.arg("-R").arg(render_mode);
         }

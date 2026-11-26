@@ -27,13 +27,24 @@ impl GameImporter {
         Ok(count)
     }
 
-    /// Extrae un `.zip` en un hilo separado reportando progreso para no congelar la UI
-    pub fn start_async_zip_extract(zip_path: PathBuf, target_dir: PathBuf) -> Arc<Mutex<ImportProgress>> {
+    /// Extrae un archivo `.zip` o `.7z` en un hilo separado reportando progreso para no congelar la UI
+    pub fn start_async_zip_extract(archive_path: PathBuf, target_dir: PathBuf) -> Arc<Mutex<ImportProgress>> {
         let progress = Arc::new(Mutex::new(ImportProgress::default()));
         let progress_worker = Arc::clone(&progress);
 
         thread::spawn(move || {
-            let result = Self::extract_zip_internal(&zip_path, &target_dir, Some(&progress_worker));
+            let is_7z = archive_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("7z"))
+                .unwrap_or(false);
+
+            let result = if is_7z {
+                Self::extract_7z_internal(&archive_path, &target_dir, Some(&progress_worker))
+            } else {
+                Self::extract_zip_internal(&archive_path, &target_dir, Some(&progress_worker))
+            };
+
             if let Ok(mut guard) = progress_worker.lock() {
                 match result {
                     Ok((count, hash_opt)) => {
@@ -49,15 +60,56 @@ impl GameImporter {
         progress
     }
 
-    /// Extrae un pack de mod o shader `.zip` dentro de `game/mods/` de forma segura
-    pub fn extract_mod_zip(zip_path: &Path, game_dir: &Path) -> io::Result<usize> {
+    /// Extrae un pack de mod o shader (`.zip` o `.7z`) dentro de `game/mods/` de forma segura
+    pub fn extract_mod_zip(archive_path: &Path, game_dir: &Path) -> io::Result<usize> {
         let mods_dir = if game_dir.is_file() {
             game_dir.parent().unwrap_or(Path::new("game")).join("mods")
         } else {
             game_dir.join("mods")
         };
-        let (count, _) = Self::extract_zip_internal(zip_path, &mods_dir, None)?;
+        let is_7z = archive_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("7z"))
+            .unwrap_or(false);
+        let (count, _) = if is_7z {
+            Self::extract_7z_internal(archive_path, &mods_dir, None)?
+        } else {
+            Self::extract_zip_internal(archive_path, &mods_dir, None)?
+        };
         Ok(count)
+    }
+
+    fn extract_7z_internal(
+        archive_path: &Path,
+        target_dir: &Path,
+        progress: Option<&Arc<Mutex<ImportProgress>>>,
+    ) -> io::Result<(usize, Option<String>)> {
+        if !target_dir.exists() {
+            fs::create_dir_all(target_dir)?;
+        }
+
+        let mut extracted_count = 0usize;
+        sevenz_rust::decompress_file_with_extract_fn(archive_path, target_dir, |entry, reader, dest| {
+            let name = entry.name();
+            if name.contains("..") {
+                return Ok(false);
+            }
+            if !entry.is_directory() {
+                extracted_count += 1;
+                if let Some(p) = progress {
+                    if let Ok(mut g) = p.lock() {
+                        g.done_files = extracted_count;
+                        g.current_file = name.to_string();
+                    }
+                }
+            }
+            sevenz_rust::default_entry_extract_fn(entry, reader, dest)
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Error 7z: {}", e)))?;
+
+        let hash = AssetCache::compute_file_crc32(archive_path).ok();
+        Ok((extracted_count, hash))
     }
 
     fn extract_zip_internal(
@@ -84,7 +136,7 @@ impl GameImporter {
             let mut entry = archive.by_index(i)?;
             let enclosed_name = match entry.enclosed_name() {
                 Some(path) => path.to_owned(),
-                None => continue, // Evita Zip Slip
+                None => continue,
             };
 
             if let Some(p) = progress {
