@@ -137,14 +137,16 @@ impl EngineSupervisor {
         None
     }
 
-    fn build_command(runner_exe: &Path, config: &LauncherConfig) -> Command {
-        let game_file = if config.game_path.is_file() {
+    fn resolve_game_file(config: &LauncherConfig) -> PathBuf {
+        if config.game_path.is_file() {
             config.game_path.clone()
         } else {
             let (_, detected_exe) = GameImporter::check_game_folder(&config.game_path);
             detected_exe.unwrap_or_else(|| config.game_path.clone())
-        };
+        }
+    }
 
+    fn build_command(runner_exe: &Path, game_file: &Path, config: &LauncherConfig) -> Command {
         let mut cmd = Command::new(runner_exe);
         #[cfg(windows)]
         {
@@ -161,7 +163,7 @@ impl EngineSupervisor {
                 cmd.creation_flags(flags);
             }
         }
-        cmd.arg(&game_file);
+        cmd.arg(game_file);
 
         if let Some(render_mode) = config.fps_mode.to_arg() {
             cmd.arg("-R").arg(render_mode);
@@ -218,10 +220,17 @@ impl EngineSupervisor {
     pub fn launch_direct_blocking(config: &LauncherConfig) -> Result<i32, String> {
         let runner_exe = Self::resolve_runner_path(&config.runner_path)
             .ok_or_else(|| format!("No se encontró el runner OpenGMK en: {:?}", config.runner_path))?;
-        let mut cmd = Self::build_command(&runner_exe, config);
-        let status = cmd
-            .status()
+        let game_file = Self::resolve_game_file(config);
+        let mut cmd = Self::build_command(&runner_exe, &game_file, config);
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("Error ejecutando OpenGMK: {}", e))?;
+        let pid = child.id();
+        let icon_handle = thread::spawn(move || crate::win_icon::imp::apply_game_exe_icon(pid, &game_file));
+        let status = child
+            .wait()
+            .map_err(|e| format!("Error esperando OpenGMK: {}", e))?;
+        let _guard = icon_handle.join();
         Ok(status.code().unwrap_or(0))
     }
 
@@ -230,7 +239,8 @@ impl EngineSupervisor {
         let runner_exe = Self::resolve_runner_path(&config.runner_path)
             .ok_or_else(|| format!("No se encontró el runner OpenGMK (gm8emulator.exe) en: {:?}", config.runner_path))?;
 
-        let mut cmd = Self::build_command(&runner_exe, config);
+        let game_file = Self::resolve_game_file(config);
+        let mut cmd = Self::build_command(&runner_exe, &game_file, config);
         if !config.show_console {
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
@@ -253,8 +263,12 @@ impl EngineSupervisor {
             let pid = child.id();
             let _ = tx.send(RunnerEvent::Started(pid));
 
+            // Aplicar el icono del .exe original a la ventana de OpenGMK en cuanto aparezca
+            let icon_thread = thread::spawn(move || crate::win_icon::imp::apply_game_exe_icon(pid, &game_file));
+
             match child.wait_with_output() {
                 Ok(output) => {
+                    let _icon_guard = icon_thread.join();
                     let duration = start.elapsed();
                     let code = output.status.code().unwrap_or(-1);
 
@@ -272,6 +286,7 @@ impl EngineSupervisor {
                     }
                 }
                 Err(e) => {
+                    let _icon_guard = icon_thread.join();
                     let _ = tx.send(RunnerEvent::Crashed(-1, format!("Fallo durante ejecución: {}", e)));
                 }
             }

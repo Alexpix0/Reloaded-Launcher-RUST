@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_icon;
 mod cache;
 mod config;
 mod importer;
@@ -10,6 +11,7 @@ mod stats;
 mod type_chart;
 mod ui;
 mod ui_widgets;
+mod win_icon;
 
 use config::LauncherConfig;
 use eframe::egui::Vec2;
@@ -58,9 +60,16 @@ fn main() -> eframe::Result<()> {
         Vec2::new(920.0, 620.0)
     };
 
+    let icon_data = std::sync::Arc::new(eframe::egui::IconData {
+        rgba: app_icon::generate_rgba(64),
+        width: 64,
+        height: 64,
+    });
+
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_decorations(false)
+            .with_icon(icon_data)
             .with_inner_size(initial_size)
             .with_min_inner_size(Vec2::new(820.0, 560.0))
             .with_resizable(true)
