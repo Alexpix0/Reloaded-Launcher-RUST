@@ -47,12 +47,13 @@ struct PeerConn {
 struct ServerShared {
     running: AtomicBool,
     next_id: AtomicU64,
-    next_req_id: AtomicU64,
     host_name: Mutex<String>,
     default_room: Mutex<String>,
     game_dir: Option<PathBuf>,
+    bin_dir: Option<PathBuf>,
     peers: Mutex<HashMap<u64, PeerConn>>,
-    pending_reqs: Mutex<HashMap<u64, (u64, u64)>>, // req_id -> (sender_id, target_id)
+    /// Maps (requester_id, target_id) and inverse notifications for WCANCEL.
+    pending_reqs: Mutex<HashMap<(u64, u64), Instant>>,
     logs: Mutex<VecDeque<String>>,
 }
 
@@ -95,12 +96,13 @@ pub struct LanServerHandle {
 }
 
 impl LanServerHandle {
-    /// Inicia el servidor Relay LAN en `0.0.0.0:<port>` (o `127.0.0.1:0` en tests si `enable_udp == false`).
+    /// Inicia el servidor Relay LAN en `0.0.0.0:<port>` (o `127.0.0.1:0` en tests si `port == 0`).
     pub fn start(
         port: u16,
         room: String,
         host_name: String,
         game_dir: Option<PathBuf>,
+        bin_dir: Option<PathBuf>,
         enable_udp: bool,
     ) -> Result<Self, String> {
         let bind_addr = if port == 0 {
@@ -118,20 +120,26 @@ impl LanServerHandle {
             .set_nonblocking(true)
             .map_err(|e| format!("set_nonblocking falló: {}", e))?;
 
+        let normalized_room = if room.trim().is_empty() {
+            "mundo".to_string()
+        } else {
+            room.trim().to_string()
+        };
+
         let shared = Arc::new(ServerShared {
             running: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
-            next_req_id: AtomicU64::new(1),
             host_name: Mutex::new(host_name),
-            default_room: Mutex::new(room.clone()),
+            default_room: Mutex::new(normalized_room.clone()),
             game_dir,
+            bin_dir,
             peers: Mutex::new(HashMap::new()),
             pending_reqs: Mutex::new(HashMap::new()),
             logs: Mutex::new(VecDeque::new()),
         });
         shared.push_log(format!(
-            "Sala LAN '{}' escuchando en TCP :{} (sin internet requerido).",
-            room, actual_port
+            "Sala LAN '{}' escuchando en TCP :{} (protocolo ROZ/Zibelan exacto).",
+            normalized_room, actual_port
         ));
 
         // Hilo TCP principal
@@ -243,12 +251,63 @@ impl Drop for LanServerHandle {
     }
 }
 
+fn format_wp(id: u64, map_room: &str, x: &str, y: &str, state: &str, name: &str) -> String {
+    let st = if state.trim().is_empty() { "-" } else { state.trim() };
+    format!("WP {} {} {} {} {} {}", id, map_room, x, y, st, name)
+}
+
+fn collect_room_positions(shared: &ServerShared, lobby_room: &str, exclude_id: u64) -> Vec<String> {
+    shared
+        .peers
+        .lock()
+        .map(|peers| {
+            peers
+                .iter()
+                .filter(|(&pid, p)| pid != exclude_id && p.room == lobby_room)
+                .filter_map(|(&pid, p)| {
+                    p.last_pos
+                        .as_ref()
+                        .map(|(r, x, y, st)| format_wp(pid, r, x, y, st, &p.name))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const ALLOWED_LAN_DLLS: &[&str] = &[
+    "libEGL.dll",
+    "libGLESv2.dll",
+    "d3dcompiler_47.dll",
+    "libz.dll",
+    "rosynch7.dll",
+];
+
+fn resolve_shared_bin_file(shared: &ServerShared, file_name: &str) -> Option<PathBuf> {
+    if let Some(ref bdir) = shared.bin_dir {
+        let p = bdir.join(file_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(ref gdir) = shared.game_dir {
+        let p = gdir.join("bin").join(file_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: SocketAddr) {
     let Ok(write_stream) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(stream);
-    let mut joined_room = String::from("mundo");
+    let mut joined_room = shared
+        .default_room
+        .lock()
+        .map(|r| r.clone())
+        .unwrap_or_else(|_| String::from("mundo"));
     let mut registered = false;
     let mut line = String::new();
 
@@ -268,14 +327,23 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
                 match cmd {
                     "WVER" | "WBUILD" | "WTID" | "WTSPR" => {}
                     "HELLO" => {
-                        let _ = register_peer(&shared, id, "Jugador", "mundo", &write_stream);
+                        let name = if rest.trim().is_empty() { "Jugador" } else { rest.trim() };
+                        register_peer(&shared, id, name, &joined_room, &write_stream);
                         registered = true;
                         shared.send_line_to(id, &format!("WELCOME {}", id));
                     }
+                    // Wire spec roz.rs: `WJOIN <name>` (un solo argumento de texto)
                     "WJOIN" | "JOIN" => {
-                        let mut jp = rest.splitn(3, ' ');
-                        let room = jp.next().filter(|s| !s.is_empty()).unwrap_or("mundo").to_string();
-                        let name = jp.next().filter(|s| !s.is_empty()).unwrap_or("Jugador").to_string();
+                        let name = if rest.trim().is_empty() {
+                            "Jugador".to_string()
+                        } else {
+                            rest.trim().to_string()
+                        };
+                        let room = shared
+                            .default_room
+                            .lock()
+                            .map(|r| r.clone())
+                            .unwrap_or_else(|_| String::from("mundo"));
                         joined_room = room.clone();
                         register_peer(&shared, id, &name, &room, &write_stream);
                         registered = true;
@@ -283,36 +351,23 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
                         shared.send_line_to(id, &format!("WOK {}", id));
                         shared.push_log(format!("{} (#{}) conectado desde {} [{}]", name, id, addr.ip(), room));
 
-                        // Enviar posiciones existentes en la sala al recién llegado
-                        let existing: Vec<String> = shared
-                            .peers
-                            .lock()
-                            .map(|peers| {
-                                peers
-                                    .iter()
-                                    .filter(|(&pid, p)| pid != id && p.room == room)
-                                    .filter_map(|(&pid, p)| {
-                                        p.last_pos.as_ref().map(|(r, x, y, st)| {
-                                            if st.is_empty() {
-                                                format!("WP {} {} {} {} {}", pid, r, x, y, p.name)
-                                            } else {
-                                                format!("WP {} {} {} {} {} {}", pid, r, x, y, p.name, st)
-                                            }
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        for wp in existing {
+                        for wp in collect_room_positions(&shared, &room, id) {
                             shared.send_line_to(id, &wp);
                         }
                     }
+                    "WSYNC" => {
+                        for wp in collect_room_positions(&shared, &joined_room, id) {
+                            shared.send_line_to(id, &wp);
+                        }
+                    }
+                    // Wire spec roz.rs: `WPOS <room> <x> <y> [state]` -> broadcast `WP <id> <room> <x> <y> <state> <name>`
                     "WPOS" => {
                         let mut wp = rest.splitn(4, ' ');
-                        let rm = wp.next().unwrap_or(&joined_room).to_string();
+                        let rm = wp.next().unwrap_or("0").to_string();
                         let x = wp.next().unwrap_or("0").to_string();
                         let y = wp.next().unwrap_or("0").to_string();
-                        let st = wp.next().unwrap_or("").to_string();
+                        let st_raw = wp.next().unwrap_or("-");
+                        let st = if st_raw.trim().is_empty() { "-" } else { st_raw.trim() }.to_string();
 
                         let mut sender_name = String::from("Jugador");
                         if let Ok(mut peers) = shared.peers.lock() {
@@ -321,52 +376,59 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
                                 p.last_pos = Some((rm.clone(), x.clone(), y.clone(), st.clone()));
                             }
                         }
-                        let out = if st.is_empty() {
-                            format!("WP {} {} {} {} {}", id, rm, x, y, sender_name)
-                        } else {
-                            format!("WP {} {} {} {} {} {}", id, rm, x, y, sender_name, st)
-                        };
+                        let out = format_wp(id, &rm, &x, &y, &st, &sender_name);
                         shared.broadcast_room(&joined_room, id, &out);
                     }
                     "WSAY" => {
                         shared.broadcast_room(&joined_room, id, &format!("WSAY {} {}", id, rest));
                         shared.push_log(format!("[{}] #{}: {}", joined_room, id, rest));
                     }
+                    // Wire spec roz.rs: `WREQ <target> <kind> <info>` -> `WREQ <sender_id> <kind> <info>`
                     "WREQ" => {
                         let mut rp = rest.splitn(3, ' ');
                         if let Ok(target_id) = rp.next().unwrap_or("").parse::<u64>() {
                             let kind = rp.next().unwrap_or("duel");
                             let info = rp.next().unwrap_or("");
-                            let req_id = shared.next_req_id.fetch_add(1, Ordering::Relaxed);
                             if let Ok(mut reqs) = shared.pending_reqs.lock() {
-                                reqs.insert(req_id, (id, target_id));
+                                reqs.insert((id, target_id), Instant::now());
                             }
                             let msg = if info.is_empty() {
-                                format!("WREQ {} {} {}", id, req_id, kind)
+                                format!("WREQ {} {}", id, kind)
                             } else {
-                                format!("WREQ {} {} {} {}", id, req_id, kind, info)
+                                format!("WREQ {} {} {}", id, kind, info)
                             };
                             shared.send_line_to(target_id, &msg);
                         }
                     }
+                    // Wire spec roz.rs: `WANS <sender_id> <answer>` -> envía `WANS <responder_id> <answer>` al emisor
                     "WANS" => {
                         let mut ap = rest.splitn(2, ' ');
-                        if let Ok(req_id) = ap.next().unwrap_or("").parse::<u64>() {
-                            let ans = ap.next().unwrap_or("0");
+                        if let Ok(target_or_sender) = ap.next().unwrap_or("").parse::<u64>() {
+                            let ans = ap.next().unwrap_or("0").trim();
                             if let Ok(mut reqs) = shared.pending_reqs.lock() {
-                                if let Some((sender_id, _)) = reqs.remove(&req_id) {
-                                    shared.send_line_to(sender_id, &format!("WANS {} {}", req_id, ans));
-                                }
+                                reqs.remove(&(target_or_sender, id));
+                                reqs.remove(&(id, target_or_sender));
                             }
+                            shared.send_line_to(target_or_sender, &format!("WANS {} {}", id, ans));
                         }
                     }
                     "WCANCEL" => {
-                        if let Ok(req_id) = rest.trim().parse::<u64>() {
+                        if let Ok(target_id) = rest.trim().parse::<u64>() {
                             if let Ok(mut reqs) = shared.pending_reqs.lock() {
-                                if let Some((sender_id, target_id)) = reqs.remove(&req_id) {
-                                    let other = if sender_id == id { target_id } else { sender_id };
-                                    shared.send_line_to(other, &format!("WCANCEL {}", req_id));
-                                }
+                                reqs.remove(&(id, target_id));
+                                reqs.remove(&(target_id, id));
+                            }
+                            shared.send_line_to(target_id, &format!("WCANCEL {}", id));
+                        } else if let Ok(mut reqs) = shared.pending_reqs.lock() {
+                            let matched: Vec<(u64, u64)> = reqs
+                                .keys()
+                                .copied()
+                                .filter(|&(s, t)| s == id || t == id)
+                                .collect();
+                            for k in matched {
+                                reqs.remove(&k);
+                                let other = if k.0 == id { k.1 } else { k.0 };
+                                shared.send_line_to(other, &format!("WCANCEL {}", id));
                             }
                         }
                     }
@@ -406,9 +468,48 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
                             let _ = w.flush();
                         }
                     }
+                    "GET_SFX" => {
+                        let sent = shared
+                            .game_dir
+                            .as_ref()
+                            .map(|d| d.join("musica.sf2"))
+                            .and_then(|p| fs::read(p).ok())
+                            .map(|bytes| send_blob(&write_stream, "SFX_OK", &bytes))
+                            .unwrap_or(false);
+                        if !sent {
+                            let mut w = &write_stream;
+                            let _ = w.write_all(b"SFX_MISSING\n");
+                            let _ = w.flush();
+                        }
+                    }
+                    "GET_ENGINE" => {
+                        let sent = resolve_shared_bin_file(&shared, "gm8emulator-online.exe")
+                            .and_then(|p| fs::read(p).ok())
+                            .map(|bytes| send_blob(&write_stream, "ENGINE_OK", &bytes))
+                            .unwrap_or(false);
+                        if !sent {
+                            let mut w = &write_stream;
+                            let _ = w.write_all(b"ENGINE_MISSING\n");
+                            let _ = w.flush();
+                        }
+                    }
+                    "GET_DLL" => {
+                        let dll_name = rest.trim();
+                        let sent = ALLOWED_LAN_DLLS
+                            .iter()
+                            .find(|&&allowed| allowed.eq_ignore_ascii_case(dll_name))
+                            .and_then(|&canonical| resolve_shared_bin_file(&shared, canonical))
+                            .and_then(|p| fs::read(p).ok())
+                            .map(|bytes| send_blob(&write_stream, "DLL_OK", &bytes))
+                            .unwrap_or(false);
+                        if !sent {
+                            let mut w = &write_stream;
+                            let _ = w.write_all(b"DLL_MISSING\n");
+                            let _ = w.flush();
+                        }
+                    }
                     "WEND" | "BYE" => break,
                     _ => {
-                        // Retransmitir mensajes genéricos (MSG/IN/SUM) dentro de la sala
                         if cmd == "MSG" || cmd == "IN" || cmd == "SUM" {
                             shared.broadcast_room(&joined_room, id, trimmed);
                         }
@@ -468,8 +569,13 @@ fn fetch_one_blob(reader: &mut BufReader<TcpStream>, stream: &mut TcpStream, cmd
     Ok(None)
 }
 
-/// Descarga `online.paquete` y `data/text/mundo.txt` directo desde el host de la Sala LAN (sin internet).
-pub fn fetch_online_assets_from_lan(server_addr: &str, game_path: &Path) -> Result<String, String> {
+/// Descarga `online.paquete`, `data/text/mundo.txt`, `musica.sf2`, `gm8emulator-online.exe`
+/// y las DLLs ANGLE disponibles directo desde el host de la Sala LAN (sin internet).
+pub fn fetch_online_assets_from_lan(
+    server_addr: &str,
+    game_path: &Path,
+    bin_dir: &Path,
+) -> Result<String, String> {
     let addr: SocketAddr = server_addr
         .trim()
         .to_socket_addrs()
@@ -478,7 +584,7 @@ pub fn fetch_online_assets_from_lan(server_addr: &str, game_path: &Path) -> Resu
         .ok_or_else(|| "Sin dirección IP válida.".to_string())?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|e| format!("No se pudo conectar a {}: {}", addr, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
 
     let game_dir = if game_path.is_file() {
@@ -500,10 +606,38 @@ pub fn fetch_online_assets_from_lan(server_addr: &str, game_path: &Path) -> Resu
             .map_err(|e| format!("Error guardando mundo.txt: {}", e))?;
         got.push("mundo.txt");
     }
+    if !game_dir.join("musica.sf2").is_file() {
+        if let Some(sfx_bytes) = fetch_one_blob(&mut reader, &mut stream, "GET_SFX", "SFX_OK")? {
+            crate::saves::atomic_write_file(&game_dir.join("musica.sf2"), &sfx_bytes)
+                .map_err(|e| format!("Error guardando musica.sf2: {}", e))?;
+            got.push("musica.sf2");
+        }
+    }
+    let online_exe = bin_dir.join("gm8emulator-online.exe");
+    if !online_exe.is_file() {
+        if let Some(eng_bytes) = fetch_one_blob(&mut reader, &mut stream, "GET_ENGINE", "ENGINE_OK")? {
+            let _ = fs::create_dir_all(bin_dir);
+            crate::saves::atomic_write_file(&online_exe, &eng_bytes)
+                .map_err(|e| format!("Error guardando gm8emulator-online.exe: {}", e))?;
+            got.push("gm8emulator-online.exe");
+        }
+    }
+    for &dll in ALLOWED_LAN_DLLS {
+        let dst = bin_dir.join(dll);
+        if !dst.is_file() {
+            if let Some(dll_bytes) =
+                fetch_one_blob(&mut reader, &mut stream, &format!("GET_DLL {}", dll), "DLL_OK")?
+            {
+                let _ = fs::create_dir_all(bin_dir);
+                crate::saves::atomic_write_file(&dst, &dll_bytes)
+                    .map_err(|e| format!("Error guardando {}: {}", dll, e))?;
+            }
+        }
+    }
     let _ = stream.write_all(b"BYE\n");
 
     if got.is_empty() {
-        Ok("El host LAN no tenía online.paquete adicional (conectado igualmente).".to_string())
+        Ok("El host LAN no tenía archivos adicionales (conectado igualmente).".to_string())
     } else {
         Ok(format!("Recibido por LAN sin internet: {}.", got.join(" + ")))
     }
@@ -625,61 +759,177 @@ pub fn detect_local_ipv4s() -> Vec<LocalIpEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reloaded_cleanroom::roz::{
+        encode_current_world_handshake, parse_server_line, ClientCommand, SelfPosition, ServerEvent,
+        StateBlob,
+    };
 
     #[test]
-    fn lan_relay_two_clients_sync_position_and_disconnect() {
-        let srv = LanServerHandle::start(0, "mundo".to_string(), "Alex".to_string(), None, false).unwrap();
+    fn lan_relay_matches_roz_wire_protocol_and_validates_with_cleanroom() {
+        let srv = LanServerHandle::start(0, "sala_casa".to_string(), "Alex".to_string(), None, None, false)
+            .unwrap();
         let addr: SocketAddr = format!("127.0.0.1:{}", srv.port).parse().unwrap();
 
         let mut c1 = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut r1 = BufReader::new(c1.try_clone().unwrap());
 
-        c1.write_all(b"WJOIN mundo Alex\nWTID 12345\nWTSPR 2\nWVER 8\nWBUILD 20261109\n").unwrap();
+        for frame in encode_current_world_handshake(b"Alex", b"12345", Some(b"2")).unwrap() {
+            c1.write_all(&frame).unwrap();
+        }
         let mut ack1 = String::new();
         r1.read_line(&mut ack1).unwrap();
-        assert_eq!(ack1.trim(), "WOK 1");
+        assert_eq!(
+            parse_server_line(ack1.trim_end().as_bytes()).unwrap(),
+            Some(ServerEvent::Ok { id: 1 })
+        );
 
         let mut c2 = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut r2 = BufReader::new(c2.try_clone().unwrap());
 
-        c2.write_all(b"WJOIN mundo Novia\n").unwrap();
+        c2.write_all(&ClientCommand::Join { name: b"Novia".to_vec() }.encode().unwrap())
+            .unwrap();
         let mut ack2 = String::new();
         r2.read_line(&mut ack2).unwrap();
-        assert_eq!(ack2.trim(), "WOK 2");
+        assert_eq!(
+            parse_server_line(ack2.trim_end().as_bytes()).unwrap(),
+            Some(ServerEvent::Ok { id: 2 })
+        );
 
-        // Jugador 1 envía posición y Jugador 2 la recibe como WP
-        c1.write_all(b"WPOS mundo 120 240 idle\n").unwrap();
+        // Jugador 1 envía WPOS y Jugador 2 recibe WP válido según reloaded_cleanroom::roz
+        let pos_cmd = ClientCommand::Position(SelfPosition {
+            room: 42,
+            x: 120,
+            y: 240,
+            state: StateBlob::parse(b"S,100,0,0,0,1,1").unwrap(),
+        })
+        .encode()
+        .unwrap();
+        c1.write_all(&pos_cmd).unwrap();
+
         let mut wp_line = String::new();
         r2.read_line(&mut wp_line).unwrap();
-        assert_eq!(wp_line.trim(), "WP 1 mundo 120 240 Alex idle");
+        let ev = parse_server_line(wp_line.trim_end().as_bytes())
+            .unwrap()
+            .expect("WP parsed");
+        match ev {
+            ServerEvent::Position(pos) => {
+                assert_eq!(pos.id, 1);
+                assert_eq!(pos.room, 42);
+                assert_eq!(pos.x, 120);
+                assert_eq!(pos.y, 240);
+                assert_eq!(pos.state.as_bytes(), b"S,100,0,0,0,1,1");
+                assert_eq!(pos.name, b"Alex");
+            }
+            other => panic!("Evento inesperado: {:?}", other),
+        }
 
-        // Al salir Jugador 1, Jugador 2 recibe WDEL 1
-        c1.write_all(b"WEND\n").unwrap();
+        // Retransmisión WREQ / WANS exacta roz.rs
+        c1.write_all(
+            &ClientCommand::Request {
+                target: 2,
+                kind: b"battle".to_vec(),
+                info: b"0".to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        let mut req_line = String::new();
+        r2.read_line(&mut req_line).unwrap();
+        assert_eq!(
+            parse_server_line(req_line.trim_end().as_bytes()).unwrap(),
+            Some(ServerEvent::Request {
+                id: 1,
+                kind: b"battle".to_vec(),
+                info: b"0".to_vec(),
+            })
+        );
+
+        c2.write_all(&ClientCommand::Answer { request: 1, answer: 1 }.encode().unwrap())
+            .unwrap();
+        let mut ans_line = String::new();
+        r1.read_line(&mut ans_line).unwrap();
+        assert_eq!(
+            parse_server_line(ans_line.trim_end().as_bytes()).unwrap(),
+            Some(ServerEvent::Answer { id: 2, answer: 1 })
+        );
+
+        // WPOS sin state convierte a `-` válido para roz.rs StateBlob
+        c2.write_all(
+            &ClientCommand::Position(SelfPosition {
+                room: 42,
+                x: 300,
+                y: 400,
+                state: StateBlob::parse(b"-").unwrap(),
+            })
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        let mut wp_empty_state = String::new();
+        r1.read_line(&mut wp_empty_state).unwrap();
+        match parse_server_line(wp_empty_state.trim_end().as_bytes()).unwrap() {
+            Some(ServerEvent::Position(pos)) => {
+                assert_eq!(pos.id, 2);
+                assert!(pos.state.is_none());
+                assert_eq!(pos.name, b"Novia");
+            }
+            other => panic!("WP sin state inesperado: {:?}", other),
+        }
+
+        // Al salir Jugador 1, Jugador 2 recibe WDEL 1 válido
+        c1.write_all(&ClientCommand::End.encode().unwrap()).unwrap();
         drop(c1);
         let mut wdel_line = String::new();
         r2.read_line(&mut wdel_line).unwrap();
-        assert_eq!(wdel_line.trim(), "WDEL 1");
+        assert_eq!(
+            parse_server_line(wdel_line.trim_end().as_bytes()).unwrap(),
+            Some(ServerEvent::Delete { id: 1 })
+        );
     }
 
     #[test]
-    fn lan_server_transfers_pack_and_world_to_client() {
-        let base = std::env::temp_dir().join("reloaded_lan_pack_test");
-        let host_dir = base.join("host");
-        let client_dir = base.join("client");
+    fn lan_server_transfers_pack_world_and_engine_to_client() {
+        let base = std::env::temp_dir().join("reloaded_lan_pack_test_v08");
+        let host_game = base.join("host_game");
+        let host_bin = base.join("host_bin");
+        let client_game = base.join("client_game");
+        let client_bin = base.join("client_bin");
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(host_dir.join("data/text")).unwrap();
-        fs::create_dir_all(&client_dir).unwrap();
+        fs::create_dir_all(host_game.join("data/text")).unwrap();
+        fs::create_dir_all(&host_bin).unwrap();
+        fs::create_dir_all(&client_game).unwrap();
 
-        fs::write(host_dir.join("online.paquete"), b"FAKE_PAQUETE_12345").unwrap();
-        fs::write(host_dir.join("data/text/mundo.txt"), b"mundo=1").unwrap();
+        fs::write(host_game.join("online.paquete"), b"FAKE_PAQUETE_12345").unwrap();
+        fs::write(host_game.join("data/text/mundo.txt"), b"mundo=1").unwrap();
+        fs::write(host_game.join("musica.sf2"), b"FAKE_SF2").unwrap();
+        fs::write(host_bin.join("gm8emulator-online.exe"), b"MZ_ONLINE_EXE").unwrap();
+        fs::write(host_bin.join("libEGL.dll"), b"FAKE_EGL").unwrap();
 
-        let srv = LanServerHandle::start(0, "mundo".to_string(), "Alex".to_string(), Some(host_dir), false).unwrap();
-        let msg = fetch_online_assets_from_lan(&format!("127.0.0.1:{}", srv.port), &client_dir).unwrap();
+        let srv = LanServerHandle::start(
+            0,
+            "mundo".to_string(),
+            "Alex".to_string(),
+            Some(host_game),
+            Some(host_bin),
+            false,
+        )
+        .unwrap();
+        let msg = fetch_online_assets_from_lan(
+            &format!("127.0.0.1:{}", srv.port),
+            &client_game,
+            &client_bin,
+        )
+        .unwrap();
         assert!(msg.contains("online.paquete"));
-        assert_eq!(fs::read(client_dir.join("online.paquete")).unwrap(), b"FAKE_PAQUETE_12345");
-        assert_eq!(fs::read(client_dir.join("data/text/mundo.txt")).unwrap(), b"mundo=1");
+        assert!(msg.contains("gm8emulator-online.exe"));
+        assert_eq!(fs::read(client_game.join("online.paquete")).unwrap(), b"FAKE_PAQUETE_12345");
+        assert_eq!(fs::read(client_game.join("data/text/mundo.txt")).unwrap(), b"mundo=1");
+        assert_eq!(fs::read(client_game.join("musica.sf2")).unwrap(), b"FAKE_SF2");
+        assert_eq!(fs::read(client_bin.join("gm8emulator-online.exe")).unwrap(), b"MZ_ONLINE_EXE");
+        assert_eq!(fs::read(client_bin.join("libEGL.dll")).unwrap(), b"FAKE_EGL");
 
         let _ = fs::remove_dir_all(&base);
     }

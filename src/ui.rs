@@ -163,7 +163,7 @@ impl LauncherApp {
         let current_tab = Tab::from_u8(config.last_tab);
         let tray = SystemTray::start(cc.egui_ctx.clone());
         let (cached_game_ok, cached_game_exe) = GameImporter::check_game_folder(&config.game_path);
-        let cached_runner_found = EngineSupervisor::resolve_runner_path(&config.runner_path).is_some();
+        let cached_runner_found = EngineSupervisor::select_runner_for_config(&config).is_some();
 
         Self {
             config,
@@ -266,7 +266,7 @@ impl LauncherApp {
         let (ok, exe) = GameImporter::check_game_folder(&self.config.game_path);
         self.cached_game_ok = ok;
         self.cached_game_exe = exe;
-        self.cached_runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+        self.cached_runner_found = EngineSupervisor::select_runner_for_config(&self.config).is_some();
         self.last_fs_probe = Instant::now();
     }
 
@@ -275,7 +275,7 @@ impl LauncherApp {
             let (ok, exe) = GameImporter::check_game_folder(&self.config.game_path);
             self.cached_game_ok = ok;
             self.cached_game_exe = exe;
-            self.cached_runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+            self.cached_runner_found = EngineSupervisor::select_runner_for_config(&self.config).is_some();
             self.last_fs_probe = Instant::now();
         }
         (self.cached_game_ok, self.cached_game_exe.clone(), self.cached_runner_found)
@@ -391,8 +391,25 @@ impl LauncherApp {
                     Ok(msg) => self.notify(msg, false),
                     Err(e) => self.notify(e, true),
                 }
+            } else if ext == "exe" {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if fname.contains("motor") || fname.contains("gm8emulator") || fname.contains("online") {
+                    match online_sync::import_online_engine_exe(&path, &self.config.runner_path) {
+                        Ok(msg) => {
+                            self.refresh_all();
+                            self.notify(msg, false);
+                        }
+                        Err(e) => self.notify(e, true),
+                    }
+                } else {
+                    self.notify("Si es un motor Online, usa Importador → Importar motor Online (.exe).", false);
+                }
             } else {
-                self.notify("Formato no soportado al arrastrar (.zip, .7z, .sav, .team, .paquete, .sf2).", true);
+                self.notify("Formato no soportado al arrastrar (.zip, .7z, .sav, .team, .paquete, .sf2, .exe).", true);
             }
         }
     }
@@ -1609,27 +1626,46 @@ impl LauncherApp {
 
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "PAQUETE ONLINE / LAN (PARA JUEGO ORIGINAL)", p.accent_green);
+            section_kicker(ui, "PAQUETE Y MOTOR ONLINE / LAN", p.accent_green);
             ui.add_space(6.0);
             let game_dir = if self.config.game_path.is_file() {
                 self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
             } else {
                 self.config.game_path.clone()
             };
+            let bin_dir = online_sync::resolve_bin_dir(&self.config.runner_path);
+            let has_motor = EngineSupervisor::resolve_online_runner_path(&self.config.runner_path).is_some();
             let has_pack = game_dir.join("online.paquete").is_file();
             let has_world = game_dir.join("data/text/mundo.txt").is_file();
+            let has_sfx = game_dir.join("musica.sf2").is_file();
             ui.label(
                 RichText::new(format!(
-                    "Estado: online.paquete [{}] • mundo.txt [{}] (si tu laptop ya lo tiene, la Sala LAN lo envía sin internet al PC de tu pareja)",
+                    "Estado: motor64 [{}] • online.paquete [{}] • mundo.txt [{}] • musica.sf2 [{}]",
+                    if has_motor { "OK" } else { "Falta" },
                     if has_pack { "OK" } else { "Falta" },
-                    if has_world { "OK" } else { "Falta" }
+                    if has_world { "OK" } else { "Falta" },
+                    if has_sfx { "OK" } else { "Opcional" }
                 ))
                 .size(12.0)
-                .color(if has_pack { p.accent_green } else { p.text_secondary }),
+                .color(if has_motor && has_pack && has_world { p.accent_green } else { p.text_secondary }),
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if action_pill_button(ui, "Importar archivo Online (.paquete / .txt / .sf2)...", false, p).clicked() {
+                if action_pill_button(ui, "Importar motor Online (.exe)...", false, p).clicked() {
+                    if let Some(src) = rfd::FileDialog::new()
+                        .add_filter("Motor / Ejecutable Online (.exe)", &["exe"])
+                        .pick_file()
+                    {
+                        match online_sync::import_online_engine_exe(&src, &self.config.runner_path) {
+                            Ok(msg) => {
+                                self.refresh_all();
+                                self.notify(msg, false);
+                            }
+                            Err(e) => self.notify(e, true),
+                        }
+                    }
+                }
+                if action_pill_button(ui, "Importar archivo (.paquete / .txt / .sf2)...", false, p).clicked() {
                     if let Some(src) = rfd::FileDialog::new()
                         .add_filter("Archivos Online", &["paquete", "txt", "sf2"])
                         .pick_file()
@@ -1640,9 +1676,10 @@ impl LauncherApp {
                         }
                     }
                 }
-                if action_pill_button(ui, "Descargar Pack Online (SHA-256)", true, p).clicked() {
+                if action_pill_button(ui, "Descargar Pack + Motor (SHA-256)", true, p).clicked() {
                     online_sync::sync_online_pack_to_game(
                         self.config.game_path.clone(),
+                        bin_dir,
                         Arc::clone(&self.online_pack_state),
                     );
                 }
@@ -2032,47 +2069,206 @@ impl LauncherApp {
         });
     }
 
+    fn apply_online_profile(&mut self, enabled: bool, protocol: &str, server: &str, room: Option<&str>) {
+        self.config.online.enabled = enabled;
+        self.config.online.protocol = protocol.to_string();
+        self.config.online.mode = protocol.to_string();
+        if protocol.eq_ignore_ascii_case("zibelan") {
+            self.config.online.zibelan_mode = "world".to_string();
+        }
+        if !server.is_empty() {
+            self.config.online.server = server.to_string();
+        }
+        if let Some(rm) = room {
+            self.config.online.room = rm.to_string();
+        }
+        self.config.online = self.config.online.normalized();
+        let _ = self.config.save();
+        let _ = self.config.online.write_to_game_dir(&self.config.game_path);
+    }
+
+    fn start_lan_host_and_connect(&mut self) {
+        let port = self.lan_port_input.trim().parse::<u16>().unwrap_or(DEFAULT_LAN_PORT);
+        let gdir = if self.config.game_path.is_file() {
+            self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
+        } else {
+            self.config.game_path.clone()
+        };
+        let bin_dir = online_sync::resolve_bin_dir(&self.config.runner_path);
+        match LanServerHandle::start(
+            port,
+            self.config.online.room.clone(),
+            self.config.online.name.clone(),
+            Some(gdir),
+            Some(bin_dir),
+            true,
+        ) {
+            Ok(handle) => {
+                let p_num = handle.port;
+                self.lan_server = Some(handle);
+                self.local_ips = lan_server::detect_local_ipv4s();
+                self.apply_online_profile(true, "relay", &format!("127.0.0.1:{}", p_num), None);
+                self.notify(format!("Sala LAN abierta en puerto {} y conectada.", p_num), false);
+            }
+            Err(e) => self.notify(e, true),
+        }
+    }
+
     fn render_settings_online(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        // Tarjeta 1: Configuración de modo Online / LAN (reloaded-online.json)
+        let game_dir = if self.config.game_path.is_file() {
+            self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
+        } else {
+            self.config.game_path.clone()
+        };
+        let bin_dir = online_sync::resolve_bin_dir(&self.config.runner_path);
+        let has_online_motor = EngineSupervisor::resolve_online_runner_path(&self.config.runner_path).is_some();
+        let has_legacy_motor = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+        let has_pack = game_dir.join("online.paquete").is_file();
+        let has_world = game_dir.join("data/text/mundo.txt").is_file();
+        let has_sfx = game_dir.join("musica.sf2").is_file();
+        let has_save = !self.saves.is_empty();
+        let has_json = game_dir.join("reloaded-online.json").is_file() && self.config.online.enabled;
+        let is_zibelan = self.config.online.protocol.eq_ignore_ascii_case("zibelan");
+
+        // Tarjeta 0: Checklist Pre-Vuelo Online (5 comprobaciones rápidas)
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "CONEXIÓN ONLINE / LAN (RELOADED-ONLINE.JSON)", p.accent_primary);
+            section_kicker(ui, "ESTADO PRE-VUELO ONLINE (5 CHECKS)", p.accent_green);
             ui.add_space(6.0);
 
+            ui.horizontal_wrapped(|ui| {
+                let (m_color, m_txt) = if has_online_motor {
+                    (p.accent_green, "Motor Online64 [OK]")
+                } else if has_legacy_motor {
+                    (p.accent_primary, "Solo Motor Legacy [Parcial]")
+                } else {
+                    (p.accent_red, "Motor [Falta]")
+                };
+                status_dot(ui, m_color);
+                ui.label(RichText::new(m_txt).size(11.5).color(m_color).strong());
+                ui.add_space(10.0);
+
+                let pm_ok = has_pack && has_world;
+                let pm_col = if pm_ok { p.accent_green } else { p.accent_red };
+                status_dot(ui, pm_col);
+                ui.label(
+                    RichText::new(if pm_ok { "Pack + Mundo [OK]" } else { "Pack / Mundo [Falta]" })
+                        .size(11.5)
+                        .color(pm_col)
+                        .strong(),
+                );
+                ui.add_space(10.0);
+
+                let sv_col = if has_save { p.accent_green } else { p.accent_primary };
+                status_dot(ui, sv_col);
+                ui.label(
+                    RichText::new(if has_save { "Partida .sav [OK]" } else { "Partida .sav [Crea en juego]" })
+                        .size(11.5)
+                        .color(sv_col),
+                );
+                ui.add_space(10.0);
+
+                let js_col = if has_json { p.accent_green } else { p.text_muted };
+                status_dot(ui, js_col);
+                ui.label(
+                    RichText::new(if has_json { "Config JSON [Activo]" } else { "Config JSON [Inactivo]" })
+                        .size(11.5)
+                        .color(js_col),
+                );
+                ui.add_space(10.0);
+
+                let (net_col, net_txt) = if let Some(srv) = &self.lan_server {
+                    (p.accent_green, format!("Host LAN :{}", srv.port))
+                } else if !self.config.online.enabled {
+                    (p.text_muted, "Red [Offline]".to_string())
+                } else if is_zibelan {
+                    (p.accent_secondary, "Red [Zibelan Público]".to_string())
+                } else {
+                    (p.accent_primary, "Red [Cliente LAN]".to_string())
+                };
+                status_dot(ui, net_col);
+                ui.label(RichText::new(net_txt).size(11.5).color(net_col));
+            });
+
+            if !(has_online_motor && has_pack && has_world) {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if action_pill_button(ui, "Descargar Todo Online Oficial (Motor64 + DLLs + Pack)", true, p).clicked() {
+                        online_sync::sync_online_pack_to_game(
+                            self.config.game_path.clone(),
+                            bin_dir.clone(),
+                            Arc::clone(&self.online_pack_state),
+                        );
+                    }
+                    ui.label(
+                        RichText::new("Sin internet: usa Host LAN para pasarlos del otro PC o Importador → Motor .exe.")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                });
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Tarjeta 1: Modos Rápidos + Configuración de modo Online / LAN (reloaded-online.json)
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "MODO DE JUEGO Y CONEXIÓN (1-CLICK)", p.accent_primary);
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Perfil rápido:").size(12.0).color(p.text_secondary));
+                let is_offline = !self.config.online.enabled;
+                let is_host = self.config.online.enabled && !is_zibelan && self.lan_server.is_some();
+                let is_client = self.config.online.enabled && !is_zibelan && self.lan_server.is_none();
+                let is_pub = self.config.online.enabled && is_zibelan;
+
+                if action_pill_button(ui, "Offline", is_offline, p).clicked() {
+                    self.lan_server = None;
+                    self.apply_online_profile(false, "relay", "", None);
+                    self.notify("Modo Offline activado.", false);
+                }
+                if action_pill_button(ui, "Host LAN (Wi-Fi)", is_host, p).clicked() {
+                    if self.lan_server.is_none() {
+                        self.start_lan_host_and_connect();
+                    } else if let Some(srv) = &self.lan_server {
+                        let p_num = srv.port;
+                        self.apply_online_profile(true, "relay", &format!("127.0.0.1:{}", p_num), None);
+                        self.notify("Conectado como Host LAN.", false);
+                    }
+                }
+                if action_pill_button(ui, "Cliente LAN", is_client, p).clicked() {
+                    self.lan_server = None;
+                    self.apply_online_profile(true, "relay", "", None);
+                    self.discovered_rooms = lan_server::discover_lan_rooms(450);
+                    if let Some(first) = self.discovered_rooms.first() {
+                        self.notify(format!("Sala '{}' encontrada ({}). Pulsa Unirse abajo.", first.room, first.addr), false);
+                    } else {
+                        self.notify("Modo Cliente LAN listo. Busca salas o escribe la IP del host.", false);
+                    }
+                }
+                if action_pill_button(ui, "Zibelan Público", is_pub, p).clicked() {
+                    self.lan_server = None;
+                    self.apply_online_profile(true, "zibelan", "64.177.48.215:5000", Some("mundo"));
+                    online_sync::check_public_world_status(Arc::clone(&self.public_world_state));
+                    self.notify("Zibelan Público configurado (64.177.48.215:5000).", false);
+                }
+            });
+
+            ui.add_space(6.0);
             let mut changed = false;
             if animated_toggle(
                 ui,
                 &mut self.config.online.enabled,
                 "Activar modo Online / LAN al iniciar el juego",
-                Some("Escribe reloaded-online.json automáticamente en la carpeta del juego"),
+                Some("Escribe reloaded-online.json automáticamente en /game y usa gm8emulator-online.exe"),
                 p,
             ) {
                 changed = true;
             }
 
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Protocolo:").size(12.0).color(p.text_secondary));
-                let is_relay = !self.config.online.protocol.eq_ignore_ascii_case("zibelan");
-                if action_pill_button(ui, "Relay LAN (Wi-Fi / Hotspot)", is_relay, p).clicked() {
-                    self.config.online.protocol = "relay".to_string();
-                    self.config.online.mode = "relay".to_string();
-                    if self.config.online.server == "64.177.48.215:5000" || self.config.online.server.trim().is_empty() {
-                        self.config.online.server = "127.0.0.1:7777".to_string();
-                    }
-                    changed = true;
-                }
-                if action_pill_button(ui, "Zibelan (Servidor Público)", !is_relay, p).clicked() {
-                    self.config.online.protocol = "zibelan".to_string();
-                    self.config.online.mode = "zibelan".to_string();
-                    if self.config.online.server == "127.0.0.1:7777" || self.config.online.server.trim().is_empty() {
-                        self.config.online.server = "64.177.48.215:5000".to_string();
-                    }
-                    changed = true;
-                }
-            });
-
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Servidor (IP:Puerto)").size(11.0).color(p.text_muted));
@@ -2096,25 +2292,7 @@ impl LauncherApp {
                 });
             });
 
-            ui.add_space(6.0);
-            let game_dir = if self.config.game_path.is_file() {
-                self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
-            } else {
-                self.config.game_path.clone()
-            };
-            let has_pack = game_dir.join("online.paquete").is_file();
-            let has_world = game_dir.join("data/text/mundo.txt").is_file();
-            ui.label(
-                RichText::new(format!(
-                    "Archivos Online en juego: online.paquete [{}] • mundo.txt [{}]",
-                    if has_pack { "OK" } else { "Falta" },
-                    if has_world { "OK" } else { "Falta" }
-                ))
-                .size(11.5)
-                .color(if has_pack { p.accent_green } else { p.text_muted }),
-            );
-
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if action_pill_button(ui, "Guardar configuración Online", false, p).clicked() {
                     self.config.online = self.config.online.normalized();
@@ -2124,9 +2302,10 @@ impl LauncherApp {
                         Err(e) => self.notify(format!("No se pudo escribir reloaded-online.json: {}", e), true),
                     }
                 }
-                if action_pill_button(ui, "Sincronizar Pack Online (SHA-256)", false, p).clicked() {
+                if action_pill_button(ui, "Sincronizar Pack + Motor (SHA-256)", false, p).clicked() {
                     online_sync::sync_online_pack_to_game(
                         self.config.game_path.clone(),
+                        bin_dir.clone(),
                         Arc::clone(&self.online_pack_state),
                     );
                 }
@@ -2184,7 +2363,7 @@ impl LauncherApp {
             section_kicker(ui, "SALA LAN / HOTSPOT (1-CLICK, SIN INTERNET)", p.accent_green);
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Para jugar de a 2 en el mismo Wi-Fi (con o sin internet) o compartiendo Hotspot desde tu laptop.")
+                RichText::new("Para jugar de a 2 en el mismo Wi-Fi (con o sin internet) o compartiendo Hotspot. Comparte pack y motor directo por LAN.")
                     .size(12.0)
                     .color(p.text_secondary),
             );
@@ -2208,12 +2387,7 @@ impl LauncherApp {
                             self.notify("Sala LAN detenida.", false);
                         }
                         if action_pill_button(ui, "Conectar este PC (127.0.0.1)", true, p).clicked() {
-                            self.config.online.enabled = true;
-                            self.config.online.protocol = "relay".to_string();
-                            self.config.online.mode = "relay".to_string();
-                            self.config.online.server = format!("127.0.0.1:{}", snap.port);
-                            let _ = self.config.save();
-                            let _ = self.config.online.write_to_game_dir(&self.config.game_path);
+                            self.apply_online_profile(true, "relay", &format!("127.0.0.1:{}", snap.port), None);
                             self.notify("Este PC apuntando a tu Sala LAN local.", false);
                         }
                     });
@@ -2266,33 +2440,7 @@ impl LauncherApp {
                     ui.label(RichText::new("Puerto LAN:").size(12.0).color(p.text_secondary));
                     ui.add(egui::TextEdit::singleline(&mut self.lan_port_input).desired_width(64.0));
                     if action_pill_button(ui, "Iniciar Sala LAN (1-Click)", true, p).clicked() {
-                        let port = self.lan_port_input.trim().parse::<u16>().unwrap_or(DEFAULT_LAN_PORT);
-                        let gdir = if self.config.game_path.is_file() {
-                            self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
-                        } else {
-                            self.config.game_path.clone()
-                        };
-                        match LanServerHandle::start(
-                            port,
-                            self.config.online.room.clone(),
-                            self.config.online.name.clone(),
-                            Some(gdir),
-                            true,
-                        ) {
-                            Ok(handle) => {
-                                let p_num = handle.port;
-                                self.lan_server = Some(handle);
-                                self.local_ips = lan_server::detect_local_ipv4s();
-                                self.config.online.enabled = true;
-                                self.config.online.protocol = "relay".to_string();
-                                self.config.online.mode = "relay".to_string();
-                                self.config.online.server = format!("127.0.0.1:{}", p_num);
-                                let _ = self.config.save();
-                                let _ = self.config.online.write_to_game_dir(&self.config.game_path);
-                                self.notify(format!("Sala LAN abierta en puerto {}.", p_num), false);
-                            }
-                            Err(e) => self.notify(e, true),
-                        }
+                        self.start_lan_host_and_connect();
                     }
 
                     if action_pill_button(ui, "Buscar Salas en Wi-Fi / LAN", false, p).clicked() {
@@ -2328,22 +2476,16 @@ impl LauncherApp {
                                     .color(p.text_primary),
                             );
                             if action_pill_button(ui, "Unirse", true, p).clicked() {
-                                self.config.online.enabled = true;
-                                self.config.online.protocol = "relay".to_string();
-                                self.config.online.mode = "relay".to_string();
-                                self.config.online.server = rm.addr.clone();
-                                self.config.online.room = rm.room.clone();
-                                let _ = self.config.save();
-                                let _ = self.config.online.write_to_game_dir(&self.config.game_path);
+                                self.apply_online_profile(true, "relay", &rm.addr, Some(&rm.room));
 
-                                let gdir = if self.config.game_path.is_file() {
-                                    self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
-                                } else {
-                                    self.config.game_path.clone()
-                                };
-                                if !gdir.join("online.paquete").is_file() || !gdir.join("data/text/mundo.txt").is_file() {
-                                    match lan_server::fetch_online_assets_from_lan(&rm.addr, &self.config.game_path) {
+                                if !has_pack || !has_world || !has_online_motor || !has_sfx {
+                                    match lan_server::fetch_online_assets_from_lan(
+                                        &rm.addr,
+                                        &self.config.game_path,
+                                        &bin_dir,
+                                    ) {
                                         Ok(transfer_msg) => {
+                                            self.refresh_all();
                                             self.notify(format!("Unido a {} — {}", rm.host_name, transfer_msg), false);
                                         }
                                         Err(e) => {
@@ -2362,7 +2504,62 @@ impl LauncherApp {
 
         ui.add_space(10.0);
 
-        // Tarjeta 3: Diagnóstico Clean-Room y Latencia TCP (colapsable para mantener limpia la vista)
+        // Tarjeta 3: Logs en vivo del motor Online (stdout / stderr en tiempo real)
+        let engine_logs = self.supervisor.recent_logs();
+        if self.supervisor.active_pid().is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(350));
+        }
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                section_kicker(ui, "LOGS EN VIVO DEL MOTOR ONLINE", p.accent_secondary);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_pill_button(ui, "Limpiar", false, p).clicked() {
+                        self.supervisor.clear_logs();
+                    }
+                    if action_pill_button(ui, "Copiar logs", false, p).clicked() {
+                        ui.ctx().copy_text(engine_logs.join("\n"));
+                        self.notify("Logs copiados al portapapeles.", false);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            egui::Frame::none()
+                .fill(p.bg_control)
+                .rounding(egui::Rounding::same(6.0))
+                .inner_margin(egui::Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if engine_logs.is_empty() {
+                        ui.label(
+                            RichText::new("Sin salida aún. Al iniciar el juego verás aquí los eventos [online] / WOK / Zibelan en tiempo real.")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(130.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &engine_logs {
+                                    let low = line.to_ascii_lowercase();
+                                    let color = if low.contains("error") || low.contains("[stderr]") || low.contains("rejected") {
+                                        p.accent_red
+                                    } else if low.contains("[online]") || low.contains("wok") || low.contains("[reloaded-online]") {
+                                        p.accent_green
+                                    } else {
+                                        p.text_secondary
+                                    };
+                                    ui.label(RichText::new(line).size(11.0).monospace().color(color));
+                                }
+                            });
+                    }
+                });
+        });
+
+        ui.add_space(10.0);
+
+        // Tarjeta 4: Diagnóstico Clean-Room y Latencia TCP (colapsable para mantener limpia la vista)
         let specs = online_diag::get_cleanroom_summary();
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2443,7 +2640,7 @@ impl LauncherApp {
                     .strong(),
             );
             ui.label(
-                RichText::new("Incluye: Online & LAN en sidebar, Controles en sidebar, modo Zibelan LAN compat, TextEdit oscuro y Drag & Drop .paquete/.sf2.")
+                RichText::new("Incluye: Motor Online64 (build 20261202) + DLLs ANGLE SHA-256, Relay LAN 100% ROZ/Zibelan, sync P2P sin internet, Pre-Vuelo 5 checks, perfiles 1-Click, Importador .exe y logs en vivo.")
                     .size(11.5)
                     .color(p.text_secondary),
             );

@@ -96,10 +96,38 @@ pub fn check_public_world_status(state: Arc<Mutex<PublicWorldState>>) {
     });
 }
 
-/// Descarga y verifica por SHA-256 `online.paquete`, `musica.sf2` y `mundo.txt` desde `/api/pc/latest`.
-pub fn sync_online_pack_to_game(game_path: PathBuf, state: Arc<Mutex<OnlinePackSyncState>>) {
+const ONLINE_BIN_DLLS: &[&str] = &[
+    "libEGL.dll",
+    "libGLESv2.dll",
+    "d3dcompiler_47.dll",
+    "libz.dll",
+    "rosynch7.dll",
+];
+
+/// Resuelve la carpeta de ejecutables (`bin/`) asociada al runner configurado.
+pub fn resolve_bin_dir(runner_path: &Path) -> PathBuf {
+    match runner_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("bin"),
+    }
+}
+
+/// Ruta esperada del ejecutable oficial OpenGMK Online (`gm8emulator-online.exe`).
+pub fn online_engine_path(runner_path: &Path) -> PathBuf {
+    resolve_bin_dir(runner_path).join("gm8emulator-online.exe")
+}
+
+/// Descarga y verifica por SHA-256 `online.paquete`, `musica.sf2`, `mundo.txt`,
+/// `gm8emulator-online.exe` (`motor64`) y las DLLs ANGLE requeridas desde `/api/pc/latest`.
+pub fn sync_online_pack_to_game(
+    game_path: PathBuf,
+    bin_dir: PathBuf,
+    state: Arc<Mutex<OnlinePackSyncState>>,
+) {
     if let Ok(mut g) = state.lock() {
-        *g = OnlinePackSyncState::Syncing("Consultando manifiesto /api/pc/latest...".to_string());
+        *g = OnlinePackSyncState::Syncing(
+            "Consultando /api/pc/latest (pack + motor online + DLLs)...".to_string(),
+        );
     }
     thread::spawn(move || {
         let game_dir = if game_path.is_file() {
@@ -110,18 +138,23 @@ pub fn sync_online_pack_to_game(game_path: PathBuf, state: Arc<Mutex<OnlinePackS
 
         let script = format!(
             "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-            $json = (Invoke-WebRequest -Uri '{site}/api/pc/latest' -UseBasicParsing -TimeoutSec 15).Content; \
+            $json = (Invoke-WebRequest -Uri '{site}/api/pc/latest' -UseBasicParsing -TimeoutSec 20).Content; \
             $obj = $json | ConvertFrom-Json; \
             $iny = $obj.inyectado; \
             if (-not $iny) {{ throw 'El manifiesto no incluye bloque inyectado.' }}; \
             $dir = '{dir}'; \
             $txtDir = Join-Path $dir 'data\\text'; \
-            New-Item -ItemType Directory -Path $dir, $txtDir -Force | Out-Null; \
+            $binDir = '{bin}'; \
+            New-Item -ItemType Directory -Path $dir, $txtDir, $binDir -Force | Out-Null; \
             $dl = {{ param($item, $dest) \
                 if (-not $item -or -not $item.url) {{ return }}; \
+                if ((Test-Path $dest) -and $item.sha256) {{ \
+                    $cur = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLower(); \
+                    if ($cur -eq $item.sha256.ToLower()) {{ return }} \
+                }}; \
                 $u = if ($item.url -match '^https?://') {{ $item.url }} else {{ '{site}' + $item.url }}; \
                 $tmp = $dest + '.tmp'; \
-                Invoke-WebRequest -Uri $u -OutFile $tmp -UseBasicParsing -TimeoutSec 60; \
+                Invoke-WebRequest -Uri $u -OutFile $tmp -UseBasicParsing -TimeoutSec 180; \
                 if ($item.sha256) {{ \
                     $h = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower(); \
                     if ($h -ne $item.sha256.ToLower()) {{ Remove-Item $tmp -Force; throw ('SHA256 inválido en ' + $dest) }} \
@@ -131,13 +164,20 @@ pub fn sync_online_pack_to_game(game_path: PathBuf, state: Arc<Mutex<OnlinePackS
             & $dl $iny.paquete (Join-Path $dir 'online.paquete'); \
             & $dl $iny.musica (Join-Path $dir 'musica.sf2'); \
             & $dl $iny.mundo (Join-Path $txtDir 'mundo.txt'); \
-            Write-Output ('Build ' + $iny.build + ' sincronizado')",
+            if ($iny.motor64) {{ & $dl $iny.motor64 (Join-Path $binDir 'gm8emulator-online.exe') }}; \
+            & $dl $iny.angle_egl (Join-Path $binDir 'libEGL.dll'); \
+            & $dl $iny.angle_gles (Join-Path $binDir 'libGLESv2.dll'); \
+            & $dl $iny.d3dcompiler (Join-Path $binDir 'd3dcompiler_47.dll'); \
+            & $dl $iny.angle_zlib (Join-Path $binDir 'libz.dll'); \
+            & $dl $iny.angle_win7 (Join-Path $binDir 'rosynch7.dll'); \
+            Write-Output ('Build ' + $iny.build + ' + Motor64 verificados')",
             site = ONLINE_SITE,
-            dir = game_dir.to_string_lossy().replace('\'', "''")
+            dir = game_dir.to_string_lossy().replace('\'', "''"),
+            bin = bin_dir.to_string_lossy().replace('\'', "''")
         );
 
         let next = match run_ps_hidden(&script) {
-            Ok(msg) => OnlinePackSyncState::Done(format!("Paquete Online listo ({}).", msg)),
+            Ok(msg) => OnlinePackSyncState::Done(format!("Online 100% listo ({}).", msg)),
             Err(e) => OnlinePackSyncState::Error(format!("Error sincronizando Online: {}", e)),
         };
         if let Ok(mut g) = state.lock() {
@@ -168,6 +208,52 @@ pub fn open_lan_firewall_ports(tcp_port: u16, udp_port: u16) -> Result<String, S
 #[cfg(not(windows))]
 pub fn open_lan_firewall_ports(_tcp_port: u16, _udp_port: u16) -> Result<String, String> {
     Ok("No requerido fuera de Windows.".to_string())
+}
+
+/// Importa manualmente un motor `.exe` (ej. `Pokemon-Reloaded-Online-motor-windows-64.exe` o lanzador online)
+/// hacia `bin/gm8emulator-online.exe`, copiando también DLLs ANGLE adyacentes si están junto al `.exe`.
+pub fn import_online_engine_exe(src: &Path, runner_path: &Path) -> Result<String, String> {
+    if !src.is_file() {
+        return Err(format!("No existe el archivo: {:?}", src));
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "exe" {
+        return Err("Selecciona un archivo ejecutable .exe válido.".to_string());
+    }
+
+    let bin_dir = resolve_bin_dir(runner_path);
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("No se pudo crear {:?}: {}", bin_dir, e))?;
+    let dest = online_engine_path(runner_path);
+
+    let bytes = fs::read(src).map_err(|e| format!("Error leyendo {:?}: {}", src, e))?;
+    crate::saves::atomic_write_file(&dest, &bytes)
+        .map_err(|e| format!("Error guardando {:?}: {}", dest, e))?;
+
+    let mut copied_dlls = 0usize;
+    if let Some(src_dir) = src.parent() {
+        for dll in ONLINE_BIN_DLLS {
+            let src_dll = src_dir.join(dll);
+            let dst_dll = bin_dir.join(dll);
+            if src_dll.is_file() && !dst_dll.exists() {
+                if let Ok(dll_bytes) = fs::read(&src_dll) {
+                    if crate::saves::atomic_write_file(&dst_dll, &dll_bytes).is_ok() {
+                        copied_dlls += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(format!(
+        "Motor Online instalado en {:?} ({:.1} MB, {} DLLs adjuntas).",
+        dest,
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        copied_dlls
+    ))
 }
 
 /// Importa manualmente `online.paquete`, `mundo.txt` o `musica.sf2` a la carpeta del juego.
@@ -215,5 +301,26 @@ mod tests {
         let (n, msg) = parse_estado_json(r#"{"jugadores":7}"#);
         assert_eq!(n, 7);
         assert!(msg.contains("7 jugadores conectados"));
+    }
+
+    #[test]
+    fn import_online_engine_copies_exe_and_adjacent_dlls() {
+        let base = std::env::temp_dir().join("reloaded_online_engine_import_test");
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("downloads");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let src_exe = src_dir.join("Pokemon-Reloaded-Online-motor-windows-64.exe");
+        fs::write(&src_exe, b"MZ_FAKE_MOTOR64").unwrap();
+        fs::write(src_dir.join("libEGL.dll"), b"FAKE_EGL").unwrap();
+
+        let runner_cfg = bin_dir.join("gm8emulator.exe");
+        let msg = import_online_engine_exe(&src_exe, &runner_cfg).unwrap();
+        assert!(msg.contains("1 DLLs"));
+        assert_eq!(fs::read(bin_dir.join("gm8emulator-online.exe")).unwrap(), b"MZ_FAKE_MOTOR64");
+        assert_eq!(fs::read(bin_dir.join("libEGL.dll")).unwrap(), b"FAKE_EGL");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
