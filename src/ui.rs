@@ -785,7 +785,11 @@ impl eframe::App for LauncherApp {
                                     }
                                 }
                             }
-                            ui.label(RichText::new("v0.4.0  •  Ctrl+Enter iniciar").size(10.0).color(palette.text_muted));
+                            ui.label(
+                                RichText::new(format!("v{}  •  Ctrl+Enter iniciar", env!("CARGO_PKG_VERSION")))
+                                    .size(10.0)
+                                    .color(palette.text_muted),
+                            );
                         });
                 });
             });
