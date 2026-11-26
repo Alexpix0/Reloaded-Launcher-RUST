@@ -92,8 +92,12 @@ pub struct LauncherApp {
     stats: LauncherStats,
     supervisor: EngineSupervisor,
     tray: SystemTray,
-    gamepad_monitor: GamepadMonitor,
+    gamepad_monitor: Option<GamepadMonitor>,
     control_bindings: Vec<ControlBinding>,
+    cached_game_ok: bool,
+    cached_game_exe: Option<PathBuf>,
+    cached_runner_found: bool,
+    last_fs_probe: Instant,
     update_state: Arc<Mutex<UpdateState>>,
     current_tab: Tab,
     saves_subtab: SavesSubTab,
@@ -131,14 +135,6 @@ impl LauncherApp {
                 prop.insert(0, "segoeui".to_owned());
             }
         }
-        if let Ok(mono_bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
-            fonts
-                .font_data
-                .insert("consolas".to_owned(), egui::FontData::from_owned(mono_bytes));
-            if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                mono.insert(0, "consolas".to_owned());
-            }
-        }
         cc.egui_ctx.set_fonts(fonts);
 
         let config = LauncherConfig::load();
@@ -153,6 +149,8 @@ impl LauncherApp {
         let control_bindings = controls::load_bindings(&config.game_path);
         let current_tab = Tab::from_u8(config.last_tab);
         let tray = SystemTray::start(cc.egui_ctx.clone());
+        let (cached_game_ok, cached_game_exe) = GameImporter::check_game_folder(&config.game_path);
+        let cached_runner_found = EngineSupervisor::resolve_runner_path(&config.runner_path).is_some();
 
         Self {
             config,
@@ -160,8 +158,12 @@ impl LauncherApp {
             stats,
             supervisor: EngineSupervisor::new(),
             tray,
-            gamepad_monitor: GamepadMonitor::new(),
+            gamepad_monitor: None,
             control_bindings,
+            cached_game_ok,
+            cached_game_exe,
+            cached_runner_found,
+            last_fs_probe: Instant::now(),
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             current_tab,
             saves_subtab: SavesSubTab::ActiveSlots,
@@ -239,6 +241,22 @@ impl LauncherApp {
         self.saves = SaveManager::scan_saves(&self.config.game_path);
         self.backups = SaveManager::scan_backups(&self.config.backups_dir);
         self.custom_mods = ModsManager::scan_custom_mods(&self.config.game_path);
+        let (ok, exe) = GameImporter::check_game_folder(&self.config.game_path);
+        self.cached_game_ok = ok;
+        self.cached_game_exe = exe;
+        self.cached_runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+        self.last_fs_probe = Instant::now();
+    }
+
+    fn cached_fs_status(&mut self) -> (bool, Option<PathBuf>, bool) {
+        if self.last_fs_probe.elapsed().as_secs_f32() >= 1.5 {
+            let (ok, exe) = GameImporter::check_game_folder(&self.config.game_path);
+            self.cached_game_ok = ok;
+            self.cached_game_exe = exe;
+            self.cached_runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+            self.last_fs_probe = Instant::now();
+        }
+        (self.cached_game_ok, self.cached_game_exe.clone(), self.cached_runner_found)
     }
 
     fn card_frame(p: &ThemePalette) -> egui::Frame {
@@ -440,8 +458,7 @@ impl eframe::App for LauncherApp {
         let palette = ThemePalette::from_preset(self.config.theme);
 
         // 0. Acciones de bandeja del sistema (System Tray ^)
-        let (game_ok, _) = GameImporter::check_game_folder(&self.config.game_path);
-        let runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+        let (game_ok, _game_exe, runner_found) = self.cached_fs_status();
         let is_running_now = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
         for tray_act in self.tray.poll_actions() {
             match tray_act {
@@ -473,6 +490,7 @@ impl eframe::App for LauncherApp {
                 RunnerEvent::Started(pid) => {
                     append_audit_log(&self.config.backups_dir, &format!("OpenGMK iniciado PID {}", pid));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    crate::win_tray::imp::trim_working_set();
                 }
                 RunnerEvent::Exited(code, dur) => {
                     self.stats.record_session(dur.as_secs());
@@ -529,13 +547,11 @@ impl eframe::App for LauncherApp {
             }
         }
 
-        if matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        }
-
-        // 2b. Sondeo en vivo de mando cuando estamos en Mando y Controles
+        // 2b. Sondeo en vivo de mando cuando estamos en Mando y Controles (carga perezosa)
         if self.current_tab == Tab::Settings && self.settings_subtab == SettingsSubTab::GamepadAndControls {
-            self.gamepad_monitor.poll_live();
+            self.gamepad_monitor
+                .get_or_insert_with(GamepadMonitor::new)
+                .poll_live();
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
 
@@ -569,8 +585,6 @@ impl eframe::App for LauncherApp {
         }
 
         // 5. Atajos de teclado globales
-        let (game_ok, _) = GameImporter::check_game_folder(&self.config.game_path);
-        let runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
         let is_running = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
 
         ctx.input(|i| {
@@ -659,6 +673,7 @@ impl eframe::App for LauncherApp {
                         {
                             if self.config.minimize_to_tray {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                                crate::win_tray::imp::trim_working_set();
                             } else {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                             }
@@ -930,7 +945,7 @@ impl LauncherApp {
     }
 
     fn render_play_tab(&mut self, ui: &mut egui::Ui, runner_found: bool, p: &ThemePalette) {
-        let (game_ok, game_exe) = GameImporter::check_game_folder(&self.config.game_path);
+        let (game_ok, game_exe, _) = self.cached_fs_status();
         let is_running = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
 
         self.draw_hero_banner(ui, game_ok, &game_exe, runner_found, is_running, p);
@@ -1664,7 +1679,9 @@ impl LauncherApp {
                     self.settings_subtab = SettingsSubTab::EngineAndTheme;
                 }
                 if action_pill_button(ui, "Mando y Controles", self.settings_subtab == SettingsSubTab::GamepadAndControls, p).clicked() {
-                    self.gamepad_monitor.refresh_pads();
+                    self.gamepad_monitor
+                        .get_or_insert_with(GamepadMonitor::new)
+                        .refresh_pads();
                     self.settings_subtab = SettingsSubTab::GamepadAndControls;
                 }
                 if action_pill_button(ui, "Red Clean-Room", self.settings_subtab == SettingsSubTab::OnlineCleanroom, p).clicked() {
@@ -1817,26 +1834,27 @@ impl LauncherApp {
             section_kicker(ui, "DETECTOR DE MANDOS EN VIVO (GILRS)", p.accent_green);
             ui.add_space(6.0);
 
+            let monitor = self.gamepad_monitor.get_or_insert_with(GamepadMonitor::new);
             ui.horizontal(|ui| {
-                if self.gamepad_monitor.pads.is_empty() {
+                if monitor.pads.is_empty() {
                     status_dot(ui, p.accent_primary);
                     ui.label(RichText::new("No se detectan mandos conectados (Xbox / PS / Genérico).").size(12.5).color(p.text_secondary));
                 } else {
                     status_dot(ui, p.accent_green);
-                    let names: Vec<&str> = self.gamepad_monitor.pads.iter().map(|g| g.name.as_str()).collect();
+                    let names: Vec<&str> = monitor.pads.iter().map(|g| g.name.as_str()).collect();
                     ui.label(RichText::new(format!("Conectado: {}", names.join(", "))).size(12.5).color(p.text_primary).strong());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_pill_button(ui, "Reescanear", false, p).clicked() {
-                        self.gamepad_monitor.refresh_pads();
+                        monitor.refresh_pads();
                     }
                 });
             });
 
-            if !self.gamepad_monitor.held_buttons.is_empty() {
-                let held: Vec<String> = self.gamepad_monitor.held_buttons.iter().cloned().collect();
+            if !monitor.held_buttons.is_empty() {
+                let held: Vec<String> = monitor.held_buttons.iter().cloned().collect();
                 ui.label(RichText::new(format!("Botones activos ahora: {}", held.join(" + "))).size(12.0).color(p.accent_secondary).strong());
-            } else if let Some(last) = &self.gamepad_monitor.last_event_label {
+            } else if let Some(last) = &monitor.last_event_label {
                 ui.label(RichText::new(last).size(11.5).color(p.text_muted));
             } else {
                 ui.label(RichText::new("Pulsa cualquier botón de tu mando para probarlo aquí.").size(11.5).color(p.text_muted));

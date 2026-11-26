@@ -289,10 +289,12 @@ impl EngineSupervisor {
                         };
                         let _ = tx.send(RunnerEvent::Crashed(code, log_sample));
                     }
+                    crate::win_tray::imp::wake_launcher_window();
                 }
                 Err(e) => {
                     let _icon_guard = icon_thread.join();
                     let _ = tx.send(RunnerEvent::Crashed(-1, format!("Fallo durante ejecución: {}", e)));
+                    crate::win_tray::imp::wake_launcher_window();
                 }
             }
         });
