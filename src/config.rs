@@ -34,6 +34,78 @@ impl FpsMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemePreset {
+    Obsidian,
+    PokeCrimson,
+    HoennEmerald,
+    GameBoyDmg,
+    HighContrast,
+}
+
+impl Default for ThemePreset {
+    fn default() -> Self {
+        ThemePreset::Obsidian
+    }
+}
+
+impl ThemePreset {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ThemePreset::Obsidian => "Obsidiana",
+            ThemePreset::PokeCrimson => "Kanto Carmesí",
+            ThemePreset::HoennEmerald => "Hoenn Esmeralda",
+            ThemePreset::GameBoyDmg => "Game Boy DMG",
+            ThemePreset::HighContrast => "Alto Contraste",
+        }
+    }
+
+    pub const ALL: [ThemePreset; 5] = [
+        ThemePreset::Obsidian,
+        ThemePreset::PokeCrimson,
+        ThemePreset::HoennEmerald,
+        ThemePreset::GameBoyDmg,
+        ThemePreset::HighContrast,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessPriority {
+    Normal,
+    AboveNormal,
+}
+
+impl Default for ProcessPriority {
+    fn default() -> Self {
+        ProcessPriority::Normal
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_crt_aberration() -> f32 {
+    0.002
+}
+fn default_crt_vignette() -> f32 {
+    0.12
+}
+fn default_crt_brightness() -> f32 {
+    1.05
+}
+fn default_crt_saturation() -> f32 {
+    1.0
+}
+fn default_retention() -> usize {
+    15
+}
+fn default_backups_dir() -> PathBuf {
+    PathBuf::from("backups")
+}
+fn default_window_size() -> [f32; 2] {
+    [920.0, 620.0]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
     pub runner_path: PathBuf,
@@ -46,6 +118,33 @@ pub struct LauncherConfig {
     pub crt_curvature: f32,
     pub crt_scanline: f32,
     pub gb_enabled: bool,
+
+    #[serde(default)]
+    pub theme: ThemePreset,
+    #[serde(default)]
+    pub process_priority: ProcessPriority,
+    #[serde(default)]
+    pub show_console: bool,
+    #[serde(default)]
+    pub extra_args: String,
+    #[serde(default = "default_crt_aberration")]
+    pub crt_aberration: f32,
+    #[serde(default = "default_crt_vignette")]
+    pub crt_vignette: f32,
+    #[serde(default = "default_crt_brightness")]
+    pub crt_brightness: f32,
+    #[serde(default = "default_crt_saturation")]
+    pub crt_saturation: f32,
+    #[serde(default = "default_retention")]
+    pub backup_retention_limit: usize,
+    #[serde(default = "default_backups_dir")]
+    pub backups_dir: PathBuf,
+    #[serde(default = "default_true")]
+    pub remember_window: bool,
+    #[serde(default = "default_window_size")]
+    pub window_size: [f32; 2],
+    #[serde(default)]
+    pub last_tab: u8,
 }
 
 impl Default for LauncherConfig {
@@ -61,6 +160,19 @@ impl Default for LauncherConfig {
             crt_curvature: 0.03,
             crt_scanline: 0.25,
             gb_enabled: false,
+            theme: ThemePreset::Obsidian,
+            process_priority: ProcessPriority::Normal,
+            show_console: false,
+            extra_args: String::new(),
+            crt_aberration: default_crt_aberration(),
+            crt_vignette: default_crt_vignette(),
+            crt_brightness: default_crt_brightness(),
+            crt_saturation: default_crt_saturation(),
+            backup_retention_limit: default_retention(),
+            backups_dir: default_backups_dir(),
+            remember_window: true,
+            window_size: default_window_size(),
+            last_tab: 0,
         }
     }
 }
@@ -82,6 +194,6 @@ impl LauncherConfig {
     pub fn save(&self) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(Self::CONFIG_FILE, json)
+        crate::saves::atomic_write_file(Path::new(Self::CONFIG_FILE), json.as_bytes())
     }
 }

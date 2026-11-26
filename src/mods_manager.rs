@@ -1,22 +1,109 @@
 use crate::config::LauncherConfig;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct CustomModInfo {
+    pub folder_name: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub mod_ini_path: PathBuf,
+}
 
 pub struct ModsManager;
 
 impl ModsManager {
-    /// Sincroniza la configuración de shaders y mods con el sistema nativo de OpenGMK (game/mods/)
-    pub fn sync_with_config(config: &LauncherConfig) -> Result<(), std::io::Error> {
-        let game_dir = if config.game_path.is_file() {
-            config.game_path.parent().unwrap_or(Path::new("game"))
+    pub fn mods_root(game_path: &Path) -> PathBuf {
+        let game_dir = if game_path.is_file() {
+            game_path.parent().unwrap_or(Path::new("game"))
         } else {
-            config.game_path.as_path()
+            game_path
+        };
+        game_dir.join("mods")
+    }
+
+    /// Escanea todos los mods de `game/mods/*/mod.ini` (excluyendo los integrados `crt` y `gameboy`)
+    pub fn scan_custom_mods(game_path: &Path) -> Vec<CustomModInfo> {
+        let mods_dir = Self::mods_root(game_path);
+        let mut result = Vec::new();
+
+        let Ok(entries) = fs::read_dir(mods_dir) else {
+            return result;
         };
 
-        let mods_dir = game_dir.join("mods");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let folder_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if folder_name.eq_ignore_ascii_case("crt") || folder_name.eq_ignore_ascii_case("gameboy") {
+                continue;
+            }
+            let mod_ini = path.join("mod.ini");
+            if !mod_ini.is_file() {
+                continue;
+            }
+            let content = fs::read_to_string(&mod_ini).unwrap_or_default();
+            let mut display_name = folder_name.clone();
+            let mut enabled = false;
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(val) = trimmed.strip_prefix("name=") {
+                    if !val.trim().is_empty() {
+                        display_name = val.trim().to_string();
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("enabled=") {
+                    enabled = val.trim().eq_ignore_ascii_case("true") || val.trim() == "1";
+                }
+            }
+
+            result.push(CustomModInfo {
+                folder_name,
+                display_name,
+                enabled,
+                mod_ini_path: mod_ini,
+            });
+        }
+
+        result.sort_by(|a, b| a.folder_name.cmp(&b.folder_name));
+        result
+    }
+
+    pub fn set_custom_mod_enabled(mod_ini_path: &Path, enabled: bool) -> std::io::Result<()> {
+        let content = fs::read_to_string(mod_ini_path)?;
+        let target_val = if enabled { "enabled=true" } else { "enabled=false" };
+        let mut found = false;
+        let mut out_lines: Vec<String> = content
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("enabled=") {
+                    found = true;
+                    target_val.to_string()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        if !found {
+            out_lines.push(target_val.to_string());
+        }
+        fs::write(mod_ini_path, out_lines.join("\n") + "\n")
+    }
+
+    /// Sincroniza la configuración de shaders y mods con el sistema nativo de OpenGMK (`game/mods/`)
+    pub fn sync_with_config(config: &LauncherConfig) -> Result<(), std::io::Error> {
+        let mods_dir = Self::mods_root(&config.game_path);
         fs::create_dir_all(&mods_dir)?;
 
-        let any_mod_enabled = config.crt_enabled || config.gb_enabled;
+        let custom_active = Self::scan_custom_mods(&config.game_path)
+            .iter()
+            .any(|m| m.enabled);
+        let any_mod_enabled = config.crt_enabled || config.gb_enabled || custom_active;
 
         if any_mod_enabled {
             fs::write(mods_dir.join("enabled.flag"), "")?;
@@ -26,14 +113,18 @@ impl ModsManager {
             let _ = fs::remove_file(mods_dir.join("enabled.flag"));
         }
 
-        // Mod CRT Retro
+        // Mod CRT Retro con todos los parámetros ajustables
         let crt_dir = mods_dir.join("crt");
         fs::create_dir_all(&crt_dir)?;
         let crt_ini = format!(
-            "[mod]\nname=Filtro CRT Retro\nenabled={}\neffect=crt\ncurvature={:.3}\nscanline={:.3}\nscanline_count=240.0\nmask=0.15\naberration=0.002\nvignette=0.12\nbrightness=1.05\nsaturation=1.0\ncorner=0.02\n",
+            "[mod]\nname=Filtro CRT Retro\nenabled={}\neffect=crt\ncurvature={:.3}\nscanline={:.3}\nscanline_count=240.0\nmask=0.15\naberration={:.4}\nvignette={:.3}\nbrightness={:.2}\nsaturation={:.2}\ncorner=0.02\n",
             if config.crt_enabled { "true" } else { "false" },
             config.crt_curvature,
-            config.crt_scanline
+            config.crt_scanline,
+            config.crt_aberration,
+            config.crt_vignette,
+            config.crt_brightness,
+            config.crt_saturation
         );
         fs::write(crt_dir.join("mod.ini"), crt_ini)?;
 

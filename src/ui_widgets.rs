@@ -1,6 +1,145 @@
+use crate::config::ThemePreset;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
-/// Interpolación lineal suave entre dos colores para transiciones de hover y estado.
+#[derive(Clone, Copy)]
+pub struct ThemePalette {
+    pub bg_window: Color32,
+    pub bg_sidebar: Color32,
+    pub bg_titlebar: Color32,
+    pub bg_card: Color32,
+    pub bg_control: Color32,
+    pub border_subtle: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+    pub accent_primary: Color32,
+    pub accent_secondary: Color32,
+    pub accent_green: Color32,
+    pub accent_red: Color32,
+    pub hero_tl: Color32,
+    pub hero_tr: Color32,
+    pub hero_bl: Color32,
+    pub hero_br: Color32,
+}
+
+impl ThemePalette {
+    pub fn from_preset(preset: ThemePreset) -> Self {
+        match preset {
+            ThemePreset::Obsidian => Self {
+                bg_window: Color32::from_rgb(12, 15, 22),
+                bg_sidebar: Color32::from_rgb(10, 13, 19),
+                bg_titlebar: Color32::from_rgb(9, 11, 17),
+                bg_card: Color32::from_rgb(18, 23, 34),
+                bg_control: Color32::from_rgb(24, 31, 46),
+                border_subtle: Color32::from_rgb(33, 42, 60),
+                text_primary: Color32::from_rgb(241, 245, 249),
+                text_secondary: Color32::from_rgb(172, 184, 202),
+                text_muted: Color32::from_rgb(116, 130, 152),
+                accent_primary: Color32::from_rgb(250, 204, 21),
+                accent_secondary: Color32::from_rgb(56, 189, 248),
+                accent_green: Color32::from_rgb(74, 222, 128),
+                accent_red: Color32::from_rgb(248, 113, 113),
+                hero_tl: Color32::from_rgb(19, 29, 48),
+                hero_tr: Color32::from_rgb(40, 20, 34),
+                hero_bl: Color32::from_rgb(15, 22, 36),
+                hero_br: Color32::from_rgb(26, 17, 29),
+            },
+            ThemePreset::PokeCrimson => Self {
+                bg_window: Color32::from_rgb(16, 12, 16),
+                bg_sidebar: Color32::from_rgb(13, 10, 13),
+                bg_titlebar: Color32::from_rgb(11, 8, 12),
+                bg_card: Color32::from_rgb(26, 19, 25),
+                bg_control: Color32::from_rgb(36, 25, 33),
+                border_subtle: Color32::from_rgb(58, 36, 48),
+                text_primary: Color32::from_rgb(248, 244, 246),
+                text_secondary: Color32::from_rgb(198, 176, 188),
+                text_muted: Color32::from_rgb(142, 118, 130),
+                accent_primary: Color32::from_rgb(244, 63, 94),
+                accent_secondary: Color32::from_rgb(250, 204, 21),
+                accent_green: Color32::from_rgb(74, 222, 128),
+                accent_red: Color32::from_rgb(251, 113, 133),
+                hero_tl: Color32::from_rgb(44, 16, 26),
+                hero_tr: Color32::from_rgb(28, 18, 36),
+                hero_bl: Color32::from_rgb(30, 14, 20),
+                hero_br: Color32::from_rgb(20, 14, 26),
+            },
+            ThemePreset::HoennEmerald => Self {
+                bg_window: Color32::from_rgb(10, 17, 16),
+                bg_sidebar: Color32::from_rgb(8, 14, 13),
+                bg_titlebar: Color32::from_rgb(7, 12, 11),
+                bg_card: Color32::from_rgb(16, 27, 25),
+                bg_control: Color32::from_rgb(22, 37, 34),
+                border_subtle: Color32::from_rgb(32, 58, 52),
+                text_primary: Color32::from_rgb(238, 248, 244),
+                text_secondary: Color32::from_rgb(166, 198, 186),
+                text_muted: Color32::from_rgb(106, 142, 130),
+                accent_primary: Color32::from_rgb(52, 211, 153),
+                accent_secondary: Color32::from_rgb(56, 189, 248),
+                accent_green: Color32::from_rgb(74, 222, 128),
+                accent_red: Color32::from_rgb(248, 113, 113),
+                hero_tl: Color32::from_rgb(14, 40, 34),
+                hero_tr: Color32::from_rgb(18, 30, 48),
+                hero_bl: Color32::from_rgb(12, 28, 25),
+                hero_br: Color32::from_rgb(15, 22, 34),
+            },
+            ThemePreset::GameBoyDmg => Self {
+                bg_window: Color32::from_rgb(19, 25, 16),
+                bg_sidebar: Color32::from_rgb(15, 20, 13),
+                bg_titlebar: Color32::from_rgb(13, 17, 11),
+                bg_card: Color32::from_rgb(28, 37, 22),
+                bg_control: Color32::from_rgb(37, 50, 29),
+                border_subtle: Color32::from_rgb(62, 84, 46),
+                text_primary: Color32::from_rgb(218, 234, 178),
+                text_secondary: Color32::from_rgb(164, 192, 114),
+                text_muted: Color32::from_rgb(112, 138, 76),
+                accent_primary: Color32::from_rgb(155, 188, 15),
+                accent_secondary: Color32::from_rgb(186, 218, 56),
+                accent_green: Color32::from_rgb(155, 188, 15),
+                accent_red: Color32::from_rgb(248, 113, 113),
+                hero_tl: Color32::from_rgb(36, 52, 24),
+                hero_tr: Color32::from_rgb(26, 38, 19),
+                hero_bl: Color32::from_rgb(26, 38, 19),
+                hero_br: Color32::from_rgb(20, 29, 15),
+            },
+            ThemePreset::HighContrast => Self {
+                bg_window: Color32::from_rgb(6, 8, 12),
+                bg_sidebar: Color32::from_rgb(4, 5, 8),
+                bg_titlebar: Color32::from_rgb(4, 5, 8),
+                bg_card: Color32::from_rgb(14, 18, 26),
+                bg_control: Color32::from_rgb(22, 28, 40),
+                border_subtle: Color32::from_rgb(72, 88, 116),
+                text_primary: Color32::WHITE,
+                text_secondary: Color32::from_rgb(214, 224, 238),
+                text_muted: Color32::from_rgb(158, 174, 196),
+                accent_primary: Color32::from_rgb(255, 215, 0),
+                accent_secondary: Color32::from_rgb(56, 210, 255),
+                accent_green: Color32::from_rgb(74, 240, 140),
+                accent_red: Color32::from_rgb(255, 96, 96),
+                hero_tl: Color32::from_rgb(18, 26, 46),
+                hero_tr: Color32::from_rgb(44, 16, 32),
+                hero_bl: Color32::from_rgb(12, 16, 28),
+                hero_br: Color32::from_rgb(26, 12, 22),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum WindowControlKind {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+#[derive(Clone, Copy)]
+pub enum SidebarIcon {
+    Play,
+    Saves,
+    Import,
+    Shaders,
+    Settings,
+}
+
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let lerp_u8 = |x: u8, y: u8| -> u8 { ((x as f32) + ((y as f32) - (x as f32)) * t).round() as u8 };
@@ -12,8 +151,8 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Dibuja el emblema vectorial Poké-Core interactivo con halo animado al pasar el cursor.
-pub fn draw_poke_emblem(ui: &mut egui::Ui, size: f32) -> egui::Response {
+/// Emblema vectorial Poké-Core interactivo con halo animado y ángulo de rotación opcional al hacer clic.
+pub fn draw_poke_emblem(ui: &mut egui::Ui, size: f32, angle_offset: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover().union(Sense::click()));
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.18);
 
@@ -22,41 +161,39 @@ pub fn draw_poke_emblem(ui: &mut egui::Ui, size: f32) -> egui::Response {
         let c = rect.center();
         let r = size * 0.42;
 
-        // Halo exterior sutil animado
-        let glow_alpha = (22.0 + hover_t * 50.0) as u8;
+        let glow_alpha = (24.0 + hover_t * 60.0) as u8;
         painter.circle_stroke(
             c,
             r + 2.5 + hover_t * 3.0,
             Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(250, 204, 21, glow_alpha)),
         );
 
-        // Semicírculo superior (Carmesí)
         let mut top_pts = Vec::with_capacity(18);
         for i in 0..=16 {
-            let angle = std::f32::consts::PI + (i as f32 / 16.0) * std::f32::consts::PI;
-            top_pts.push(Pos2::new(c.x + r * angle.cos(), c.y + r * angle.sin()));
+            let a = angle_offset + std::f32::consts::PI + (i as f32 / 16.0) * std::f32::consts::PI;
+            top_pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
         }
         let top_col = lerp_color(Color32::from_rgb(205, 28, 60), Color32::from_rgb(239, 50, 82), hover_t);
         painter.add(egui::epaint::PathShape::convex_polygon(top_pts, top_col, Stroke::NONE));
 
-        // Semicírculo inferior (Slate claro)
         let mut bot_pts = Vec::with_capacity(18);
         for i in 0..=16 {
-            let angle = (i as f32 / 16.0) * std::f32::consts::PI;
-            bot_pts.push(Pos2::new(c.x + r * angle.cos(), c.y + r * angle.sin()));
+            let a = angle_offset + (i as f32 / 16.0) * std::f32::consts::PI;
+            bot_pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
         }
         let bot_col = lerp_color(Color32::from_rgb(214, 222, 234), Color32::from_rgb(241, 245, 249), hover_t);
         painter.add(egui::epaint::PathShape::convex_polygon(bot_pts, bot_col, Stroke::NONE));
 
-        // Banda central divisoria
-        let band_h = (size * 0.09).max(3.0);
-        let band_rect = Rect::from_center_size(c, Vec2::new(r * 2.02, band_h));
-        painter.rect_filled(band_rect, 0.0, Color32::from_rgb(13, 16, 23));
+        let band_dx = r * angle_offset.cos();
+        let band_dy = r * angle_offset.sin();
+        let band_w = (size * 0.09).max(3.0);
+        painter.line_segment(
+            [Pos2::new(c.x - band_dx, c.y - band_dy), Pos2::new(c.x + band_dx, c.y + band_dy)],
+            Stroke::new(band_w, Color32::from_rgb(13, 16, 23)),
+        );
 
-        // Contorno limpio
         painter.circle_stroke(c, r, Stroke::new(1.5_f32, Color32::from_rgb(28, 35, 50)));
 
-        // Núcleo central interactivo
         let core_outer = r * 0.34;
         let core_inner = r * 0.19;
         painter.circle_filled(c, core_outer, Color32::from_rgb(13, 16, 23));
@@ -67,44 +204,53 @@ pub fn draw_poke_emblem(ui: &mut egui::Ui, size: f32) -> egui::Response {
     resp
 }
 
-/// Botón de control de ventana (Minimizar / Cerrar) dibujado con líneas vectoriales exactas.
-pub fn window_control_button(ui: &mut egui::Ui, is_close: bool) -> egui::Response {
+/// Botón vectorial de ventana (Minimizar / Maximizar / Cerrar).
+pub fn window_control_button(ui: &mut egui::Ui, kind: WindowControlKind, is_maximized: bool) -> egui::Response {
     let size = Vec2::new(34.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let bg_hover = if is_close {
-            Color32::from_rgb(220, 38, 38)
-        } else {
-            Color32::from_rgb(32, 41, 58)
+        let bg_hover = match kind {
+            WindowControlKind::Close => Color32::from_rgb(220, 38, 38),
+            _ => Color32::from_rgb(34, 44, 62),
         };
         let bg = lerp_color(Color32::TRANSPARENT, bg_hover, hover_t);
         painter.rect_filled(rect, 5.0, bg);
 
-        let fg = lerp_color(
-            Color32::from_rgb(148, 163, 184),
-            Color32::WHITE,
-            hover_t,
-        );
-        let stroke = Stroke::new(1.5_f32, fg);
+        let fg = lerp_color(Color32::from_rgb(148, 163, 184), Color32::WHITE, hover_t);
+        let stroke = Stroke::new(1.4_f32, fg);
         let c = rect.center();
 
-        if is_close {
-            let d = 4.2;
-            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], stroke);
-            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], stroke);
-        } else {
-            let w = 4.8;
-            painter.line_segment([Pos2::new(c.x - w, c.y + 1.0), Pos2::new(c.x + w, c.y + 1.0)], stroke);
+        match kind {
+            WindowControlKind::Close => {
+                let d = 4.2;
+                painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], stroke);
+                painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], stroke);
+            }
+            WindowControlKind::Minimize => {
+                let w = 4.8;
+                painter.line_segment([Pos2::new(c.x - w, c.y + 1.0), Pos2::new(c.x + w, c.y + 1.0)], stroke);
+            }
+            WindowControlKind::Maximize => {
+                if is_maximized {
+                    let front = Rect::from_center_size(Pos2::new(c.x - 1.2, c.y + 1.2), Vec2::splat(7.2));
+                    let back = Rect::from_center_size(Pos2::new(c.x + 1.2, c.y - 1.2), Vec2::splat(7.2));
+                    painter.rect_stroke(back, 1.0, stroke);
+                    painter.rect_filled(front, 1.0, lerp_color(Color32::from_rgb(9, 11, 17), bg_hover, hover_t));
+                    painter.rect_stroke(front, 1.0, stroke);
+                } else {
+                    let box_rect = Rect::from_center_size(c, Vec2::splat(8.5));
+                    painter.rect_stroke(box_rect, 1.0, stroke);
+                }
+            }
         }
     }
 
     resp
 }
 
-/// Punto indicador circular vectorial con halo suave.
 pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 14.0), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -118,8 +264,68 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
     }
 }
 
-/// Elemento de navegación del sidebar con barra lateral dorada animada y desplazamiento suave al hover.
-pub fn sidebar_nav_item(ui: &mut egui::Ui, active: bool, label: &str, subtitle: &str) -> egui::Response {
+fn draw_sidebar_icon(painter: &egui::Painter, center: Pos2, kind: SidebarIcon, color: Color32) {
+    let stroke = Stroke::new(1.4_f32, color);
+    match kind {
+        SidebarIcon::Play => {
+            let pts = vec![
+                Pos2::new(center.x - 3.5, center.y - 5.0),
+                Pos2::new(center.x - 3.5, center.y + 5.0),
+                Pos2::new(center.x + 5.0, center.y),
+            ];
+            painter.add(egui::epaint::PathShape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        SidebarIcon::Saves => {
+            let r = Rect::from_center_size(center, Vec2::new(10.5, 11.0));
+            painter.rect_stroke(r, 1.5, stroke);
+            painter.line_segment(
+                [Pos2::new(r.left() + 2.5, r.top() + 3.5), Pos2::new(r.right() - 2.5, r.top() + 3.5)],
+                stroke,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(center.x, r.bottom() - 3.0), Vec2::new(5.0, 3.0)),
+                0.5,
+                color,
+            );
+        }
+        SidebarIcon::Import => {
+            let r = Rect::from_center_size(Pos2::new(center.x, center.y + 2.0), Vec2::new(11.0, 6.5));
+            painter.rect_stroke(r, 1.0, stroke);
+            painter.line_segment([Pos2::new(center.x, center.y - 6.0), Pos2::new(center.x, center.y + 1.0)], stroke);
+            painter.line_segment([Pos2::new(center.x - 3.0, center.y - 2.0), Pos2::new(center.x, center.y + 1.0)], stroke);
+            painter.line_segment([Pos2::new(center.x + 3.0, center.y - 2.0), Pos2::new(center.x, center.y + 1.0)], stroke);
+        }
+        SidebarIcon::Shaders => {
+            let r = Rect::from_center_size(Pos2::new(center.x, center.y - 1.0), Vec2::new(12.0, 8.5));
+            painter.rect_stroke(r, 1.5, stroke);
+            painter.line_segment([Pos2::new(center.x - 3.5, center.y + 5.2), Pos2::new(center.x + 3.5, center.y + 5.2)], stroke);
+            painter.line_segment([Pos2::new(r.left() + 2.0, center.y - 1.0), Pos2::new(r.right() - 2.0, center.y - 1.0)], stroke);
+        }
+        SidebarIcon::Settings => {
+            painter.circle_stroke(center, 4.3, stroke);
+            painter.circle_filled(center, 1.6, color);
+            for i in 0..4 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dx = 5.8 * a.cos();
+                let dy = 5.8 * a.sin();
+                painter.line_segment(
+                    [Pos2::new(center.x - dx, center.y - dy), Pos2::new(center.x + dx, center.y + dy)],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140)),
+                );
+            }
+        }
+    }
+}
+
+/// Elemento de navegación del sidebar con icono vectorial, barra dorada animada y desplazamiento suave al hover.
+pub fn sidebar_nav_item(
+    ui: &mut egui::Ui,
+    active: bool,
+    icon: SidebarIcon,
+    label: &str,
+    subtitle: &str,
+    palette: &ThemePalette,
+) -> egui::Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.13);
@@ -128,28 +334,25 @@ pub fn sidebar_nav_item(ui: &mut egui::Ui, active: bool, label: &str, subtitle: 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
 
-        // Fondo interpolado
-        let base_bg = Color32::from_rgba_unmultiplied(22, 29, 44, 0);
-        let hover_bg = Color32::from_rgb(24, 31, 46);
-        let active_bg = Color32::from_rgb(29, 39, 58);
+        let base_bg = Color32::from_rgba_unmultiplied(palette.bg_control.r(), palette.bg_control.g(), palette.bg_control.b(), 0);
+        let hover_bg = palette.bg_card;
+        let active_bg = palette.bg_control;
         let bg = lerp_color(lerp_color(base_bg, hover_bg, hover_t), active_bg, active_t);
         painter.rect_filled(rect, 8.0, bg);
 
-        // Borde sutil en hover/activo
-        let border_alpha = ((hover_t * 0.4 + active_t * 0.8).min(1.0) * 90.0) as u8;
+        let border_alpha = ((hover_t * 0.4 + active_t * 0.8).min(1.0) * 110.0) as u8;
         if border_alpha > 0 {
             let border_col = lerp_color(
-                Color32::from_rgba_unmultiplied(56, 189, 248, border_alpha),
-                Color32::from_rgba_unmultiplied(255, 203, 5, border_alpha + 40),
+                Color32::from_rgba_unmultiplied(palette.accent_secondary.r(), palette.accent_secondary.g(), palette.accent_secondary.b(), border_alpha),
+                Color32::from_rgba_unmultiplied(palette.accent_primary.r(), palette.accent_primary.g(), palette.accent_primary.b(), (border_alpha + 40).min(255)),
                 active_t,
             );
             painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, border_col));
         }
 
-        // Barra indicadora vertical animada en el borde izquierdo
         let bar_h = (hover_t * 10.0).max(active_t * 22.0);
         if bar_h > 1.0 {
-            let bar_col = lerp_color(Color32::from_rgb(56, 189, 248), Color32::from_rgb(255, 203, 5), active_t);
+            let bar_col = lerp_color(palette.accent_secondary, palette.accent_primary, active_t);
             let bar_rect = Rect::from_center_size(
                 Pos2::new(rect.left() + 5.0, rect.center().y),
                 Vec2::new(3.0, bar_h),
@@ -157,23 +360,26 @@ pub fn sidebar_nav_item(ui: &mut egui::Ui, active: bool, label: &str, subtitle: 
             painter.rect_filled(bar_rect, 1.5, bar_col);
         }
 
-        // Desplazamiento horizontal táctil del texto
-        let shift_x = 15.0 + active_t.max(hover_t * 0.7) * 4.0;
-        let title_col = lerp_color(Color32::from_rgb(168, 180, 198), Color32::WHITE, active_t.max(hover_t * 0.85));
-        let sub_col = lerp_color(Color32::from_rgb(94, 108, 130), Color32::from_rgb(148, 163, 184), active_t.max(hover_t));
+        let shift_x = active_t.max(hover_t * 0.7) * 3.0;
+        let icon_col = lerp_color(palette.text_muted, palette.accent_primary, active_t.max(hover_t * 0.6));
+        draw_sidebar_icon(painter, Pos2::new(rect.left() + 20.0 + shift_x, rect.center().y), icon, icon_col);
+
+        let text_x = rect.left() + 34.0 + shift_x;
+        let title_col = lerp_color(palette.text_secondary, palette.text_primary, active_t.max(hover_t * 0.85));
+        let sub_col = lerp_color(palette.text_muted, palette.text_secondary, active_t.max(hover_t * 0.6));
 
         painter.text(
-            Pos2::new(rect.left() + shift_x, rect.center().y - 7.0),
+            Pos2::new(text_x, rect.center().y - 7.0),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(13.5),
+            egui::FontId::proportional(13.0),
             title_col,
         );
         painter.text(
-            Pos2::new(rect.left() + shift_x, rect.center().y + 8.5),
+            Pos2::new(text_x, rect.center().y + 8.0),
             egui::Align2::LEFT_CENTER,
             subtitle,
-            egui::FontId::proportional(10.5),
+            egui::FontId::proportional(10.0),
             sub_col,
         );
     }
@@ -181,8 +387,8 @@ pub fn sidebar_nav_item(ui: &mut egui::Ui, active: bool, label: &str, subtitle: 
     resp
 }
 
-/// Interruptor tipo toggle animado para opciones booleanas (reemplaza checkboxes básicos).
-pub fn animated_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: Option<&str>) -> bool {
+/// Interruptor tipo toggle animado.
+pub fn animated_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: Option<&str>, palette: &ThemePalette) -> bool {
     let mut changed = false;
     let width = ui.available_width();
     let height = if hint.is_some() { 38.0 } else { 28.0 };
@@ -202,11 +408,11 @@ pub fn animated_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: O
             painter.rect_filled(
                 rect.expand2(Vec2::new(4.0, 2.0)),
                 6.0,
-                Color32::from_rgba_unmultiplied(30, 41, 59, (hover_t * 110.0) as u8),
+                Color32::from_rgba_unmultiplied(palette.bg_control.r(), palette.bg_control.g(), palette.bg_control.b(), (hover_t * 140.0) as u8),
             );
         }
 
-        let title_col = lerp_color(Color32::from_rgb(226, 232, 240), Color32::WHITE, hover_t);
+        let title_col = lerp_color(palette.text_secondary, palette.text_primary, hover_t.max(on_t * 0.7));
         if let Some(hint_txt) = hint {
             painter.text(
                 Pos2::new(rect.left(), rect.center().y - 7.0),
@@ -220,7 +426,7 @@ pub fn animated_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: O
                 egui::Align2::LEFT_CENTER,
                 hint_txt,
                 egui::FontId::proportional(11.0),
-                Color32::from_rgb(148, 163, 184),
+                palette.text_muted,
             );
         } else {
             painter.text(
@@ -232,16 +438,15 @@ pub fn animated_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: O
             );
         }
 
-        // Pista del interruptor a la derecha
         let track_size = Vec2::new(38.0, 20.0);
         let track_rect = Rect::from_center_size(
             Pos2::new(rect.right() - track_size.x * 0.5 - 2.0, rect.center().y),
             track_size,
         );
-        let track_col = lerp_color(Color32::from_rgb(38, 48, 68), Color32::from_rgb(37, 99, 235), on_t);
+        let track_col = lerp_color(palette.bg_control, Color32::from_rgb(37, 99, 235), on_t);
         let border_col = lerp_color(
-            Color32::from_rgb(56, 70, 96),
-            Color32::from_rgb(96, 165, 250),
+            palette.border_subtle,
+            palette.accent_secondary,
             on_t.max(hover_t * 0.6),
         );
         painter.rect_filled(track_rect, 10.0, track_col);
@@ -261,9 +466,10 @@ pub fn animated_play_button(
     enabled: bool,
     is_running: bool,
     label: &str,
+    palette: &ThemePalette,
 ) -> egui::Response {
     let width = ui.available_width();
-    let size = Vec2::new(width, 52.0);
+    let size = Vec2::new(width, 50.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
 
@@ -285,35 +491,34 @@ pub fn animated_play_button(
         let (bg_base, bg_hover, border_base, border_hover, txt_col) = if is_running {
             (
                 Color32::from_rgb(20, 62, 48),
-                Color32::from_rgb(20, 62, 48),
-                Color32::from_rgb(34, 197, 94),
-                Color32::from_rgb(74, 222, 128),
+                Color32::from_rgb(24, 74, 56),
+                palette.accent_green,
+                Color32::WHITE,
                 Color32::from_rgb(187, 247, 208),
             )
         } else if !enabled {
             (
-                Color32::from_rgb(27, 34, 48),
-                Color32::from_rgb(27, 34, 48),
-                Color32::from_rgb(44, 54, 74),
-                Color32::from_rgb(44, 54, 74),
-                Color32::from_rgb(130, 145, 168),
+                palette.bg_control,
+                palette.bg_control,
+                palette.border_subtle,
+                palette.border_subtle,
+                palette.text_muted,
             )
         } else {
             (
                 Color32::from_rgb(190, 22, 58),
                 Color32::from_rgb(225, 32, 74),
-                Color32::from_rgb(234, 179, 8),
-                Color32::from_rgb(255, 220, 70),
+                palette.accent_primary,
+                Color32::from_rgb(255, 226, 90),
                 Color32::WHITE,
             )
         };
 
-        // Halo exterior dorado sutil al pasar el mouse
         if enabled && hover_t > 0.01 {
             painter.rect_stroke(
                 draw_rect.expand(2.0),
                 12.0,
-                Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 203, 5, (hover_t * 70.0) as u8)),
+                Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(palette.accent_primary.r(), palette.accent_primary.g(), palette.accent_primary.b(), (hover_t * 75.0) as u8)),
             );
         }
 
@@ -321,7 +526,6 @@ pub fn animated_play_button(
         let border = lerp_color(border_base, border_hover, hover_t);
         painter.rect_filled(draw_rect, 10.0, fill);
 
-        // Brillo superior interior sutil (sin aspecto plástico)
         if enabled && !is_running {
             let sheen = Rect::from_min_max(
                 Pos2::new(draw_rect.left() + 8.0, draw_rect.top() + 1.5),
@@ -332,8 +536,7 @@ pub fn animated_play_button(
 
         painter.rect_stroke(draw_rect, 10.0, Stroke::new(1.5 + hover_t * 0.5, border));
 
-        // Texto + triángulo vectorial centrado
-        let font_id = egui::FontId::proportional(16.0);
+        let font_id = egui::FontId::proportional(15.5);
         let galley = painter.layout_no_wrap(label.to_string(), font_id, txt_col);
         let tri_space = if !is_running && enabled { 22.0 } else { 0.0 };
         let total_w = galley.size().x + tri_space;
@@ -360,14 +563,13 @@ pub fn animated_play_button(
     resp
 }
 
-/// Botón estilizado para tarjetas y acciones secundarias con hover animado.
-pub fn action_pill_button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
+pub fn action_pill_button(ui: &mut egui::Ui, text: &str, active: bool, palette: &ThemePalette) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         text.to_string(),
-        egui::FontId::proportional(12.5),
+        egui::FontId::proportional(12.0),
         Color32::WHITE,
     );
-    let desired = Vec2::new(galley.size().x + 22.0, 30.0);
+    let desired = Vec2::new(galley.size().x + 20.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
 
@@ -376,14 +578,14 @@ pub fn action_pill_button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::
         let (bg, border, fg) = if active {
             (
                 lerp_color(Color32::from_rgb(37, 99, 235), Color32::from_rgb(59, 130, 246), hover_t),
-                Color32::from_rgb(96, 165, 250),
+                palette.accent_secondary,
                 Color32::WHITE,
             )
         } else {
             (
-                lerp_color(Color32::from_rgb(24, 31, 46), Color32::from_rgb(34, 44, 65), hover_t),
-                lerp_color(Color32::from_rgb(42, 54, 78), Color32::from_rgb(56, 189, 248), hover_t),
-                lerp_color(Color32::from_rgb(186, 198, 214), Color32::WHITE, hover_t),
+                lerp_color(palette.bg_control, palette.bg_card, hover_t),
+                lerp_color(palette.border_subtle, palette.accent_secondary, hover_t),
+                lerp_color(palette.text_secondary, palette.text_primary, hover_t),
             )
         };
         painter.rect_filled(rect, 6.0, bg);
@@ -392,7 +594,7 @@ pub fn action_pill_button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::
             rect.center(),
             egui::Align2::CENTER_CENTER,
             text,
-            egui::FontId::proportional(12.5),
+            egui::FontId::proportional(12.0),
             fg,
         );
     }
@@ -400,109 +602,164 @@ pub fn action_pill_button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::
     resp
 }
 
-/// Mini monitor vectorial en tiempo real para visualizar la configuración de Shaders CRT / Game Boy DMG.
-pub fn draw_shader_preview(
+pub fn animated_progress_bar(ui: &mut egui::Ui, fraction: f32, caption: &str, palette: &ThemePalette) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 6.0, palette.bg_control);
+        painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, palette.border_subtle));
+        let fill_w = (rect.width() * fraction.clamp(0.0, 1.0)).max(6.0);
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, 6.0, Color32::from_rgb(37, 99, 235));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            caption,
+            egui::FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+    }
+}
+
+/// Mini monitor interactivo "Antes / Después": arrastra la línea divisoria vertical para comparar Nativo vs Shaders.
+pub fn draw_shader_preview_split(
     ui: &mut egui::Ui,
     crt_enabled: bool,
     curvature: f32,
     scanline: f32,
+    vignette: f32,
+    brightness: f32,
     gb_enabled: bool,
+    split_ratio: &mut f32,
+    palette: &ThemePalette,
 ) {
     let width = ui.available_width();
-    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(width, 130.0), Sense::hover());
+    let (outer_rect, resp) = ui.allocate_exact_size(Vec2::new(width, 134.0), Sense::click_and_drag());
+
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            *split_ratio = ((pos.x - outer_rect.left()) / outer_rect.width()).clamp(0.1, 0.9);
+        }
+    }
 
     if ui.is_rect_visible(outer_rect) {
         let painter = ui.painter();
         let bezel_rounding = if crt_enabled { 12.0 + curvature * 90.0 } else { 8.0 };
 
-        // Marco del monitor
-        painter.rect_filled(outer_rect, 10.0, Color32::from_rgb(10, 13, 20));
-        painter.rect_stroke(outer_rect, 10.0, Stroke::new(1.0_f32, Color32::from_rgb(32, 42, 62)));
+        painter.rect_filled(outer_rect, 10.0, palette.bg_titlebar);
+        painter.rect_stroke(outer_rect, 10.0, Stroke::new(1.0_f32, palette.border_subtle));
 
         let screen = outer_rect.shrink2(Vec2::new(10.0, 10.0));
-        let (sky, grass, top_ball, bot_ball, accent) = if gb_enabled {
-            (
-                Color32::from_rgb(155, 188, 15), // DMG lightest
-                Color32::from_rgb(48, 98, 48),   // DMG dark olive
-                Color32::from_rgb(15, 56, 15),   // DMG darkest
-                Color32::from_rgb(139, 172, 15), // DMG mid
-                Color32::from_rgb(15, 56, 15),
-            )
-        } else {
-            (
-                Color32::from_rgb(24, 54, 96),
-                Color32::from_rgb(22, 101, 52),
-                Color32::from_rgb(220, 38, 38),
-                Color32::from_rgb(241, 245, 249),
-                Color32::from_rgb(250, 204, 21),
-            )
+        let split_x = screen.left() + screen.width() * (*split_ratio);
+
+        let draw_scene = |p: &egui::Painter, is_shader_side: bool| {
+            let apply_gb = is_shader_side && gb_enabled;
+            let apply_crt = is_shader_side && crt_enabled;
+            let bright_scale = if is_shader_side && crt_enabled { brightness.clamp(0.6, 1.4) } else { 1.0 };
+
+            let scale_col = |c: Color32| -> Color32 {
+                let f = |v: u8| -> u8 { ((v as f32) * bright_scale).clamp(0.0, 255.0) as u8 };
+                Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+            };
+
+            let (sky, grass, top_ball, bot_ball, accent) = if apply_gb {
+                (
+                    Color32::from_rgb(155, 188, 15),
+                    Color32::from_rgb(48, 98, 48),
+                    Color32::from_rgb(15, 56, 15),
+                    Color32::from_rgb(139, 172, 15),
+                    Color32::from_rgb(15, 56, 15),
+                )
+            } else {
+                (
+                    scale_col(Color32::from_rgb(26, 58, 102)),
+                    scale_col(Color32::from_rgb(22, 101, 52)),
+                    scale_col(Color32::from_rgb(220, 38, 38)),
+                    scale_col(Color32::from_rgb(241, 245, 249)),
+                    scale_col(Color32::from_rgb(250, 204, 21)),
+                )
+            };
+
+            p.rect_filled(screen, bezel_rounding, sky);
+            let horizon = Rect::from_min_max(Pos2::new(screen.left(), screen.center().y + 10.0), screen.max);
+            p.rect_filled(horizon, bezel_rounding * 0.5, grass);
+
+            let c = Pos2::new(screen.center().x, screen.center().y - 4.0);
+            let r = 22.0;
+            let mut top_pts = Vec::with_capacity(14);
+            for i in 0..=12 {
+                let a = std::f32::consts::PI + (i as f32 / 12.0) * std::f32::consts::PI;
+                top_pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            p.add(egui::epaint::PathShape::convex_polygon(top_pts, top_ball, Stroke::NONE));
+
+            let mut bot_pts = Vec::with_capacity(14);
+            for i in 0..=12 {
+                let a = (i as f32 / 12.0) * std::f32::consts::PI;
+                bot_pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            p.add(egui::epaint::PathShape::convex_polygon(bot_pts, bot_ball, Stroke::NONE));
+            p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 2.0, 3.0)), 0.0, Color32::from_rgb(15, 20, 28));
+            p.circle_filled(c, 5.0, accent);
+
+            if apply_crt && scanline > 0.01 {
+                let alpha = (scanline.clamp(0.0, 0.9) * 165.0) as u8;
+                let line_col = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
+                let mut y = screen.top() + 2.0;
+                while y < screen.bottom() - 2.0 {
+                    p.line_segment(
+                        [Pos2::new(screen.left() + 2.0, y), Pos2::new(screen.right() - 2.0, y)],
+                        Stroke::new(1.0_f32, line_col),
+                    );
+                    y += 4.0;
+                }
+            }
+
+            if apply_crt && vignette > 0.01 {
+                let vig_alpha = (vignette.clamp(0.0, 0.6) * 180.0) as u8;
+                p.rect_stroke(
+                    screen.shrink(2.0),
+                    bezel_rounding,
+                    Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, vig_alpha)),
+                );
+            }
         };
 
-        // Escena retro esquemática (cielo + pradera + silueta)
-        painter.rect_filled(screen, bezel_rounding, sky);
-        let horizon = Rect::from_min_max(
-            Pos2::new(screen.left(), screen.center().y + 10.0),
-            screen.max,
-        );
-        painter.rect_filled(horizon, bezel_rounding * 0.5, grass);
+        // Lado izquierdo: Nativo sin filtros
+        let left_clip = Rect::from_min_max(screen.min, Pos2::new(split_x, screen.bottom()));
+        draw_scene(&painter.with_clip_rect(left_clip), false);
 
-        // Sol/Emblema
-        let c = Pos2::new(screen.center().x, screen.center().y - 4.0);
-        let r = 22.0;
-        let mut top_pts = Vec::with_capacity(14);
-        for i in 0..=12 {
-            let a = std::f32::consts::PI + (i as f32 / 12.0) * std::f32::consts::PI;
-            top_pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
-        }
-        painter.add(egui::epaint::PathShape::convex_polygon(top_pts, top_ball, Stroke::NONE));
-
-        let mut bot_pts = Vec::with_capacity(14);
-        for i in 0..=12 {
-            let a = (i as f32 / 12.0) * std::f32::consts::PI;
-            bot_pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
-        }
-        painter.add(egui::epaint::PathShape::convex_polygon(bot_pts, bot_ball, Stroke::NONE));
-        painter.rect_filled(
-            Rect::from_center_size(c, Vec2::new(r * 2.0, 3.0)),
-            0.0,
-            Color32::from_rgb(15, 20, 28),
-        );
-        painter.circle_filled(c, 5.0, accent);
-
-        // Scanlines CRT en tiempo real
-        if crt_enabled && scanline > 0.01 {
-            let alpha = (scanline.clamp(0.0, 0.9) * 165.0) as u8;
-            let line_col = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
-            let mut y = screen.top() + 2.0;
-            while y < screen.bottom() - 2.0 {
-                painter.line_segment(
-                    [Pos2::new(screen.left() + 2.0, y), Pos2::new(screen.right() - 2.0, y)],
-                    Stroke::new(1.0_f32, line_col),
-                );
-                y += 4.0;
-            }
-        }
+        // Lado derecho: Con shaders en vivo
+        let right_clip = Rect::from_min_max(Pos2::new(split_x, screen.top()), screen.max);
+        draw_scene(&painter.with_clip_rect(right_clip), true);
 
         painter.rect_stroke(screen, bezel_rounding, Stroke::new(2.0_f32, Color32::from_rgb(20, 26, 38)));
 
-        // Etiqueta discreta de modo activo
-        let tag = match (crt_enabled, gb_enabled) {
-            (true, true) => "PREVIEW: CRT + DMG",
-            (true, false) => "PREVIEW: CRT RETRO",
-            (false, true) => "PREVIEW: GAME BOY DMG",
-            (false, false) => "PREVIEW: NATIVO",
-        };
+        // Divisor interactivo vertical
+        painter.line_segment(
+            [Pos2::new(split_x, screen.top()), Pos2::new(split_x, screen.bottom())],
+            Stroke::new(1.5_f32, palette.accent_primary),
+        );
+        painter.circle_filled(Pos2::new(split_x, screen.center().y), 6.5, palette.accent_primary);
+
         painter.text(
             Pos2::new(screen.left() + 10.0, screen.top() + 12.0),
             egui::Align2::LEFT_CENTER,
-            tag,
+            "NATIVO",
             egui::FontId::monospace(10.0),
-            if gb_enabled { Color32::from_rgb(15, 56, 15) } else { Color32::from_rgb(226, 232, 240) },
+            Color32::WHITE,
+        );
+        painter.text(
+            Pos2::new(screen.right() - 10.0, screen.top() + 12.0),
+            egui::Align2::RIGHT_CENTER,
+            "CON SHADERS (ARRASTRA)",
+            egui::FontId::monospace(10.0),
+            if gb_enabled { Color32::from_rgb(15, 56, 15) } else { palette.accent_primary },
         );
     }
 }
 
-/// Dibuja un encabezado compacto de sección en mayúsculas con alto contraste.
 pub fn section_kicker(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(RichText::new(text).size(10.5).color(color).strong());
 }

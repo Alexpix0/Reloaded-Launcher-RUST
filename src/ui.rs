@@ -1,30 +1,21 @@
 use crate::cache::AssetCache;
-use crate::config::{FpsMode, LauncherConfig};
-use crate::importer::GameImporter;
+use crate::config::{FpsMode, LauncherConfig, ProcessPriority, ThemePreset};
+use crate::importer::{GameImporter, ImportProgress};
+use crate::mods_manager::{CustomModInfo, ModsManager};
 use crate::runner::{EngineSupervisor, RunnerEvent, RunnerStatus};
-use crate::saves::{SaveFileInfo, SaveManager};
+use crate::saves::{BackupFileInfo, SaveFileInfo, SaveManager};
+use crate::stats::{append_audit_log, format_duration, LauncherStats};
+use crate::type_chart::{dual_effectiveness, TYPES};
 use crate::ui_widgets::{
-    action_pill_button, animated_play_button, animated_toggle, draw_poke_emblem, draw_shader_preview,
-    section_kicker, sidebar_nav_item, status_dot, window_control_button,
+    action_pill_button, animated_play_button, animated_progress_bar, animated_toggle,
+    draw_poke_emblem, draw_shader_preview_split, section_kicker, sidebar_nav_item, status_dot,
+    window_control_button, SidebarIcon, ThemePalette, WindowControlKind,
 };
-use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, RichText, Stroke, Vec2};
+use reloaded_cleanroom::team::{decode as decode_team, DecodeOptions};
 use std::path::PathBuf;
-use std::time::SystemTime;
-
-const BG_WINDOW: Color32 = Color32::from_rgb(12, 15, 22);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(10, 13, 19);
-const BG_TITLEBAR: Color32 = Color32::from_rgb(9, 11, 17);
-const BG_CARD: Color32 = Color32::from_rgb(18, 23, 34);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(32, 41, 58);
-
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 180, 198);
-const TEXT_MUTED: Color32 = Color32::from_rgb(112, 126, 148);
-
-const ACCENT_GOLD: Color32 = Color32::from_rgb(250, 204, 21);
-const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-const ACCENT_GREEN: Color32 = Color32::from_rgb(74, 222, 128);
-const ACCENT_RED: Color32 = Color32::from_rgb(248, 113, 113);
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Tab {
@@ -35,13 +26,77 @@ pub enum Tab {
     Settings,
 }
 
+impl Tab {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Tab::Saves,
+            2 => Tab::Files,
+            3 => Tab::Shaders,
+            4 => Tab::Settings,
+            _ => Tab::Play,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Tab::Play => 0,
+            Tab::Saves => 1,
+            Tab::Files => 2,
+            Tab::Shaders => 3,
+            Tab::Settings => 4,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum SavesSubTab {
+    ActiveSlots,
+    BackupsHistory,
+}
+
+enum PendingConfirm {
+    RestoreBackup {
+        backup_path: PathBuf,
+        backup_name: String,
+        target_slot: u16,
+    },
+    TrashSave {
+        save_path: PathBuf,
+        slot: u16,
+    },
+    ResetSettings,
+}
+
+struct ToastNotification {
+    message: String,
+    is_error: bool,
+    created_at: Instant,
+}
+
 pub struct LauncherApp {
     config: LauncherConfig,
     cache: AssetCache,
+    stats: LauncherStats,
     supervisor: EngineSupervisor,
     current_tab: Tab,
+    saves_subtab: SavesSubTab,
     saves: Vec<SaveFileInfo>,
-    status_message: Option<(String, bool)>,
+    backups: Vec<BackupFileInfo>,
+    custom_mods: Vec<CustomModInfo>,
+    saves_filter: String,
+    clone_target_slot: u16,
+    toast: Option<ToastNotification>,
+    pending_confirm: Option<PendingConfirm>,
+    async_import: Option<Arc<Mutex<ImportProgress>>>,
+    shader_split_ratio: f32,
+    emblem_angle: f32,
+    emblem_spin_until: f64,
+    show_type_chart: bool,
+    atk_type_idx: usize,
+    def1_type_idx: usize,
+    def2_type_idx: Option<usize>,
+    last_team_report: Option<String>,
+    dir_manifest_summary: Option<(usize, String)>,
 }
 
 impl LauncherApp {
@@ -55,63 +110,112 @@ impl LauncherApp {
                 prop.insert(0, "segoeui".to_owned());
             }
         }
+        if let Ok(mono_bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+            fonts
+                .font_data
+                .insert("consolas".to_owned(), egui::FontData::from_owned(mono_bytes));
+            if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                mono.insert(0, "consolas".to_owned());
+            }
+        }
         cc.egui_ctx.set_fonts(fonts);
 
-        let mut visuals = egui::Visuals::dark();
-        visuals.override_text_color = Some(TEXT_PRIMARY);
-        visuals.panel_fill = BG_WINDOW;
-        visuals.window_fill = BG_CARD;
-        visuals.faint_bg_color = Color32::from_rgb(22, 28, 42);
-        visuals.extreme_bg_color = Color32::from_rgb(7, 9, 14);
-
-        // Garantiza alto contraste en labels, checkboxes y widgets estándar
-        visuals.widgets.noninteractive.bg_fill = BG_CARD;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-        visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
-
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 31, 46);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 54, 78));
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-        visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
-
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(34, 44, 65);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, ACCENT_CYAN);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
-
-        visuals.widgets.active.bg_fill = Color32::from_rgb(42, 56, 84);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT_GOLD);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.active.rounding = egui::Rounding::same(6.0);
-
-        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-        cc.egui_ctx.set_visuals(visuals);
-
         let config = LauncherConfig::load();
+        let palette = ThemePalette::from_preset(config.theme);
+        Self::apply_theme(&cc.egui_ctx, &palette);
+
         let cache = AssetCache::load();
+        let stats = LauncherStats::load();
         let saves = SaveManager::scan_saves(&config.game_path);
+        let backups = SaveManager::scan_backups(&config.backups_dir);
+        let custom_mods = ModsManager::scan_custom_mods(&config.game_path);
+        let current_tab = Tab::from_u8(config.last_tab);
 
         Self {
             config,
             cache,
+            stats,
             supervisor: EngineSupervisor::new(),
-            current_tab: Tab::Play,
+            current_tab,
+            saves_subtab: SavesSubTab::ActiveSlots,
             saves,
-            status_message: None,
+            backups,
+            custom_mods,
+            saves_filter: String::new(),
+            clone_target_slot: 2,
+            toast: None,
+            pending_confirm: None,
+            async_import: None,
+            shader_split_ratio: 0.55,
+            emblem_angle: 0.0,
+            emblem_spin_until: 0.0,
+            show_type_chart: false,
+            atk_type_idx: 1, // Fuego por defecto
+            def1_type_idx: 3, // Planta
+            def2_type_idx: Some(16), // Acero
+            last_team_report: None,
+            dir_manifest_summary: None,
         }
     }
 
-    fn refresh_saves(&mut self) {
-        self.saves = SaveManager::scan_saves(&self.config.game_path);
+    fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
+        let mut visuals = egui::Visuals::dark();
+        visuals.override_text_color = Some(p.text_primary);
+        visuals.panel_fill = p.bg_window;
+        visuals.window_fill = p.bg_card;
+        visuals.faint_bg_color = p.bg_control;
+        visuals.extreme_bg_color = p.bg_titlebar;
+
+        visuals.widgets.noninteractive.bg_fill = p.bg_card;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+        visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
+
+        visuals.widgets.inactive.bg_fill = p.bg_control;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+
+        visuals.widgets.hovered.bg_fill = p.bg_card;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, p.accent_secondary);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+
+        visuals.widgets.active.bg_fill = p.bg_control;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.accent_primary);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+
+        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+        ctx.set_visuals(visuals);
     }
 
-    fn card_frame() -> egui::Frame {
+    fn notify(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastNotification {
+            message: msg.into(),
+            is_error,
+            created_at: Instant::now(),
+        });
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        self.current_tab = tab;
+        self.config.last_tab = tab.as_u8();
+        let _ = self.config.save();
+    }
+
+    fn refresh_all(&mut self) {
+        self.saves = SaveManager::scan_saves(&self.config.game_path);
+        self.backups = SaveManager::scan_backups(&self.config.backups_dir);
+        self.custom_mods = ModsManager::scan_custom_mods(&self.config.game_path);
+    }
+
+    fn card_frame(p: &ThemePalette) -> egui::Frame {
         egui::Frame::none()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
             .rounding(egui::Rounding::same(10.0))
-            .inner_margin(egui::Margin::same(16.0))
+            .inner_margin(egui::Margin::same(15.0))
     }
 
     fn format_relative_time(time: Option<SystemTime>) -> String {
@@ -135,19 +239,140 @@ impl LauncherApp {
 
     fn launch_game(&mut self) {
         if self.config.auto_backup_saves {
-            let backups_dir = PathBuf::from("backups");
-            let _ = SaveManager::backup_all_active_saves(&self.config.game_path, &backups_dir);
+            let results = SaveManager::backup_all_active_saves(&self.config.game_path, &self.config.backups_dir);
+            let ok_count = results.iter().filter(|r| r.is_ok()).count();
+            for s in &self.saves {
+                self.stats
+                    .last_known_save_hashes
+                    .insert(s.slot, s.digest_hex.clone());
+            }
+            let _ = self.stats.save();
+            let pruned = SaveManager::prune_old_backups(
+                &self.config.backups_dir,
+                self.config.backup_retention_limit,
+                &self.stats.pinned_backups,
+            );
+            append_audit_log(
+                &self.config.backups_dir,
+                &format!("Pre-launch backup={} pruned={}", ok_count, pruned),
+            );
         }
-        let _ = crate::mods_manager::ModsManager::sync_with_config(&self.config);
+
+        let _ = ModsManager::sync_with_config(&self.config);
         match self.supervisor.launch(&self.config) {
             Ok(()) => {
-                self.status_message = Some((
-                    "Iniciando OpenGMK. El launcher permanecerá en segundo plano hasta que salgas del juego.".to_string(),
+                append_audit_log(&self.config.backups_dir, "Lanzado OpenGMK");
+                self.notify(
+                    "Iniciando OpenGMK. El launcher se ocultará hasta que cierres el juego.",
                     false,
-                ));
+                );
             }
             Err(e) => {
-                self.status_message = Some((format!("Error al lanzar el motor: {}", e), true));
+                append_audit_log(&self.config.backups_dir, &format!("Error al lanzar: {}", e));
+                self.notify(format!("Error al lanzar: {}", e), true);
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let Some(path) = file.path else {
+                continue;
+            };
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+
+            if ext == "zip" {
+                if self.current_tab == Tab::Shaders {
+                    match GameImporter::extract_mod_zip(&path, &self.config.game_path) {
+                        Ok(n) => {
+                            self.refresh_all();
+                            self.notify(format!("Pack de mod extraído en game/mods ({} archivos).", n), false);
+                        }
+                        Err(e) => self.notify(format!("Error extrayendo mod .zip: {}", e), true),
+                    }
+                } else {
+                    self.switch_tab(Tab::Files);
+                    self.async_import = Some(GameImporter::start_async_zip_extract(
+                        path,
+                        self.config.game_path.clone(),
+                    ));
+                    self.notify("Extrayendo .zip en segundo plano...", false);
+                }
+            } else if ext == "sav" {
+                let target_slot = self.clone_target_slot.clamp(1, 10);
+                match SaveManager::clone_save_slot(&path, &self.config.game_path, target_slot) {
+                    Ok(_) => {
+                        self.refresh_all();
+                        append_audit_log(&self.config.backups_dir, &format!("Importado .sav en ranura #{}", target_slot));
+                        self.notify(format!("Partida importada en Ranura #{}.", target_slot), false);
+                    }
+                    Err(e) => self.notify(format!("Error importando .sav: {}", e), true),
+                }
+            } else if ext == "team" {
+                self.inspect_team_file(&path);
+            } else {
+                self.notify("Formato no soportado al arrastrar (usa .zip, .sav o .team).", true);
+            }
+        }
+    }
+
+    fn inspect_team_file(&mut self, path: &PathBuf) {
+        match std::fs::read(path) {
+            Ok(bytes) => match decode_team(&bytes, &DecodeOptions::default()) {
+                Ok(res) => {
+                    let trainer_name = String::from_utf8_lossy(&res.team.trainer.name).to_string();
+                    let active_pkm = res.team.slots.iter().filter(|s| s.species > 0).count();
+                    let summary = format!(
+                        "Equipo válido (v{}) • Entrenador: {} (ID {}) • Pokémon en equipo: {}/6",
+                        res.version, trainer_name, res.team.trainer.id, active_pkm
+                    );
+                    self.last_team_report = Some(summary.clone());
+                    self.notify(summary, false);
+                }
+                Err(e) => {
+                    let err_msg = format!("Archivo .TEAM inválido: {:?}", e.category);
+                    self.last_team_report = Some(err_msg.clone());
+                    self.notify(err_msg, true);
+                }
+            },
+            Err(e) => self.notify(format!("No se pudo leer .team: {}", e), true),
+        }
+    }
+
+    fn create_desktop_shortcut(&mut self) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let Ok(exe_path) = std::env::current_exe() else {
+                self.notify("No se pudo resolver la ruta del ejecutable.", true);
+                return;
+            };
+            let work_dir = exe_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| ".".to_string());
+            let script = format!(
+                "$ws = New-Object -ComObject WScript.Shell; \
+                 $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\Pokemon Reloaded Launcher.lnk'); \
+                 $s.TargetPath = '{}'; \
+                 $s.WorkingDirectory = '{}'; \
+                 $s.Description = 'Pokemon Reloaded Launcher (OpenGMK 64-bit)'; \
+                 $s.Save()",
+                exe_path.to_string_lossy().replace('\'', "''"),
+                work_dir.replace('\'', "''")
+            );
+            let res = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &script])
+                .creation_flags(0x08000000)
+                .status();
+            match res {
+                Ok(st) if st.success() => self.notify("Acceso directo creado en el Escritorio.", false),
+                _ => self.notify("No se pudo crear el acceso directo en el Escritorio.", true),
             }
         }
     }
@@ -155,16 +380,67 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let palette = ThemePalette::from_preset(self.config.theme);
+
+        // 1. Eventos del supervisor de OpenGMK
         for event in self.supervisor.poll_events() {
             match event {
-                RunnerEvent::Started(_) => {
+                RunnerEvent::Started(pid) => {
+                    append_audit_log(&self.config.backups_dir, &format!("OpenGMK iniciado PID {}", pid));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
-                RunnerEvent::Exited(..) | RunnerEvent::Crashed(..) => {
-                    self.refresh_saves();
+                RunnerEvent::Exited(code, dur) => {
+                    self.stats.record_session(dur.as_secs());
+                    self.refresh_all();
+                    // Verificación post-sesión de archivos vacíos/corruptos
+                    if let Some(slot) = self.saves.iter().find(|s| s.file_size == 0).map(|s| s.slot) {
+                        self.notify(
+                            format!("Advertencia: Ranura #{} quedó en 0 bytes. Puedes restaurarla desde Partidas.", slot),
+                            true,
+                        );
+                    }
+                    append_audit_log(
+                        &self.config.backups_dir,
+                        &format!("Sesión finalizada code={} ({}s)", code, dur.as_secs()),
+                    );
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
+                RunnerEvent::Crashed(code, _) => {
+                    self.refresh_all();
+                    append_audit_log(&self.config.backups_dir, &format!("OpenGMK crash code={}", code));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.notify(format!("OpenGMK cerró con código {}.", code), true);
+                }
+            }
+        }
+
+        // 2. Progreso de extracción ZIP asíncrona
+        if let Some(arc) = &self.async_import {
+            let mut finished_result = None;
+            if let Ok(guard) = arc.lock() {
+                if let Some(res) = &guard.finished {
+                    finished_result = Some(res.clone());
+                }
+            }
+            if let Some(res) = finished_result {
+                self.async_import = None;
+                match res {
+                    Ok((count, hash)) => {
+                        if !hash.is_empty() {
+                            let _ = self.cache.mark_validated(hash, count);
+                        }
+                        self.refresh_all();
+                        append_audit_log(&self.config.backups_dir, &format!("Importación ZIP completada ({} archivos)", count));
+                        self.notify(format!("Instalación completada ({} archivos extraídos).", count), false);
+                    }
+                    Err(e) => {
+                        self.notify(format!("Error extrayendo ZIP: {}", e), true);
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
             }
         }
 
@@ -172,169 +448,313 @@ impl eframe::App for LauncherApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        // 1. Barra de título minimalista sin bordes nativos
+        // 3. Animación de giro del emblema al hacer clic
+        let now_sec = ctx.input(|i| i.time);
+        if now_sec < self.emblem_spin_until {
+            let rem = (self.emblem_spin_until - now_sec) / 0.45;
+            self.emblem_angle = ((1.0 - rem) as f32) * std::f32::consts::TAU;
+            ctx.request_repaint();
+        } else {
+            self.emblem_angle = 0.0;
+        }
+
+        // 4. Persistencia de tamaño de ventana si cambió
+        if self.config.remember_window {
+            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                let w = rect.width();
+                let h = rect.height();
+                if (w - self.config.window_size[0]).abs() > 4.0 || (h - self.config.window_size[1]).abs() > 4.0 {
+                    self.config.window_size = [w, h];
+                    let _ = self.config.save();
+                }
+            }
+        }
+
+        // 5. Atajos de teclado globales
+        let (game_ok, _) = GameImporter::check_game_folder(&self.config.game_path);
+        let runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+        let is_running = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
+
+        ctx.input(|i| {
+            if i.key_pressed(Key::Escape) {
+                self.pending_confirm = None;
+                self.show_type_chart = false;
+                self.toast = None;
+            }
+            if i.key_pressed(Key::F5) {
+                self.refresh_all();
+                self.notify("Partidas y mods actualizados.", false);
+            }
+            if i.modifiers.matches_exact(Modifiers::CTRL) {
+                if i.key_pressed(Key::Num1) {
+                    self.switch_tab(Tab::Play);
+                } else if i.key_pressed(Key::Num2) {
+                    self.switch_tab(Tab::Saves);
+                } else if i.key_pressed(Key::Num3) {
+                    self.switch_tab(Tab::Files);
+                } else if i.key_pressed(Key::Num4) {
+                    self.switch_tab(Tab::Shaders);
+                } else if i.key_pressed(Key::Num5) {
+                    self.switch_tab(Tab::Settings);
+                } else if i.key_pressed(Key::Enter) && !is_running && game_ok && runner_found {
+                    self.launch_game();
+                }
+            }
+        });
+
+        self.handle_dropped_files(ctx);
+
+        // 6. Auto-cierre de Toast tras 4.5s
+        if let Some(t) = &self.toast {
+            let elapsed = t.created_at.elapsed().as_secs_f32();
+            if elapsed >= 4.5 {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
+        // 7. Barra de título minimalista sin bordes nativos
         egui::TopBottomPanel::top("window_titlebar")
             .exact_height(32.0)
             .frame(
                 egui::Frame::none()
-                    .fill(BG_TITLEBAR)
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(24, 30, 44)))
+                    .fill(palette.bg_titlebar)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                     .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("RELOADED").size(11.5).color(ACCENT_GOLD).strong());
-                    ui.label(RichText::new("/").size(11.0).color(TEXT_MUTED));
-                    ui.label(RichText::new("OPEN GMK x86_64").size(10.5).color(TEXT_MUTED).strong());
+                    ui.label(RichText::new("RELOADED").size(11.5).color(palette.accent_primary).strong());
+                    ui.label(RichText::new("/").size(11.0).color(palette.text_muted));
+                    ui.label(RichText::new("OPEN GMK x86_64").size(10.5).color(palette.text_muted).strong());
 
-                    let drag_w = (ui.available_width() - 78.0).max(0.0);
-                    let (_rect, drag_resp) = ui.allocate_exact_size(Vec2::new(drag_w, 24.0), egui::Sense::drag());
+                    let drag_w = (ui.available_width() - 116.0).max(0.0);
+                    let (_rect, drag_resp) = ui.allocate_exact_size(Vec2::new(drag_w, 24.0), egui::Sense::click_and_drag());
                     if drag_resp.dragged() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
+                    if drag_resp.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if window_control_button(ui, true).on_hover_text("Cerrar").clicked() {
+                        if window_control_button(ui, WindowControlKind::Close, is_maximized)
+                            .on_hover_text("Cerrar")
+                            .clicked()
+                        {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         ui.add_space(2.0);
-                        if window_control_button(ui, false).on_hover_text("Minimizar").clicked() {
+                        if window_control_button(ui, WindowControlKind::Maximize, is_maximized)
+                            .on_hover_text(if is_maximized { "Restaurar" } else { "Maximizar" })
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+                        ui.add_space(2.0);
+                        if window_control_button(ui, WindowControlKind::Minimize, is_maximized)
+                            .on_hover_text("Minimizar")
+                            .clicked()
+                        {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                     });
                 });
             });
 
-        // 2. Sidebar izquierdo de identidad y navegación
-        let runner_found = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+        // 8. Sidebar izquierdo
         egui::SidePanel::left("left_sidebar")
-            .exact_width(206.0)
+            .exact_width(210.0)
             .resizable(false)
             .frame(
                 egui::Frame::none()
-                    .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(24, 30, 44)))
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                     .inner_margin(egui::Margin::symmetric(14.0, 16.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    draw_poke_emblem(ui, 40.0);
+                    if draw_poke_emblem(ui, 40.0, self.emblem_angle).clicked() {
+                        self.emblem_spin_until = ctx.input(|i| i.time) + 0.45;
+                    }
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("POKÉMON").size(10.5).color(ACCENT_GOLD).strong());
-                        ui.label(RichText::new("RELOADED").size(15.5).color(TEXT_PRIMARY).strong());
-                        ui.label(RichText::new("Native Client").size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new("POKÉMON").size(10.5).color(palette.accent_primary).strong());
+                        ui.label(RichText::new("RELOADED").size(15.5).color(palette.text_primary).strong());
+                        ui.label(RichText::new("Native Client").size(10.5).color(palette.text_muted));
                     });
                 });
 
-                ui.add_space(18.0);
-                section_kicker(ui, "NAVEGACIÓN", TEXT_MUTED);
+                ui.add_space(16.0);
+                section_kicker(ui, "NAVEGACIÓN", palette.text_muted);
                 ui.add_space(6.0);
 
-                if sidebar_nav_item(ui, self.current_tab == Tab::Play, "Jugar", "Inicio y pacing").clicked() {
-                    self.current_tab = Tab::Play;
+                if sidebar_nav_item(ui, self.current_tab == Tab::Play, SidebarIcon::Play, "Jugar", "Inicio y pacing", &palette).clicked() {
+                    self.switch_tab(Tab::Play);
                 }
                 ui.add_space(4.0);
-                if sidebar_nav_item(ui, self.current_tab == Tab::Saves, "Partidas", "Copias atómicas").clicked() {
-                    self.current_tab = Tab::Saves;
+                if sidebar_nav_item(ui, self.current_tab == Tab::Saves, SidebarIcon::Saves, "Partidas", "Copias y .TEAM", &palette).clicked() {
+                    self.switch_tab(Tab::Saves);
                 }
                 ui.add_space(4.0);
-                if sidebar_nav_item(ui, self.current_tab == Tab::Files, "Importador", "ZIP y caché CRC32").clicked() {
-                    self.current_tab = Tab::Files;
+                if sidebar_nav_item(ui, self.current_tab == Tab::Files, SidebarIcon::Import, "Importador", "ZIP y caché CRC32", &palette).clicked() {
+                    self.switch_tab(Tab::Files);
                 }
                 ui.add_space(4.0);
-                if sidebar_nav_item(ui, self.current_tab == Tab::Shaders, "Shaders & Mods", "CRT y Game Boy").clicked() {
-                    self.current_tab = Tab::Shaders;
+                if sidebar_nav_item(ui, self.current_tab == Tab::Shaders, SidebarIcon::Shaders, "Shaders & Mods", "CRT, DMG y packs", &palette).clicked() {
+                    self.switch_tab(Tab::Shaders);
                 }
                 ui.add_space(4.0);
-                if sidebar_nav_item(ui, self.current_tab == Tab::Settings, "Ajustes", "Rutas y motor").clicked() {
-                    self.current_tab = Tab::Settings;
+                if sidebar_nav_item(ui, self.current_tab == Tab::Settings, SidebarIcon::Settings, "Ajustes", "Temas y motor", &palette).clicked() {
+                    self.switch_tab(Tab::Settings);
                 }
 
-                // Pie del sidebar con estado vivo del motor
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(15, 19, 28))
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .fill(palette.bg_card)
+                        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                         .rounding(egui::Rounding::same(8.0))
                         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                status_dot(ui, if runner_found { ACCENT_GREEN } else { ACCENT_RED });
+                                status_dot(
+                                    ui,
+                                    if is_running {
+                                        palette.accent_primary
+                                    } else if runner_found {
+                                        palette.accent_green
+                                    } else {
+                                        palette.accent_red
+                                    },
+                                );
+                                let st_txt = if let Some(pid) = self.supervisor.active_pid() {
+                                    format!("Jugando (PID {})", pid)
+                                } else if runner_found {
+                                    "OpenGMK listo".to_string()
+                                } else {
+                                    "Falta runner".to_string()
+                                };
                                 ui.label(
-                                    RichText::new(if runner_found { "OpenGMK listo" } else { "Falta runner" })
+                                    RichText::new(st_txt)
                                         .size(11.5)
-                                        .color(if runner_found { TEXT_PRIMARY } else { ACCENT_RED })
+                                        .color(if runner_found { palette.text_primary } else { palette.accent_red })
                                         .strong(),
                                 );
                             });
-                            ui.label(RichText::new("v0.2.0  •  Windows 64-bit").size(10.0).color(TEXT_MUTED));
+                            if is_running {
+                                ui.add_space(4.0);
+                                if action_pill_button(ui, "Detener juego (PID)", false, &palette).clicked() {
+                                    match self.supervisor.terminate_running() {
+                                        Ok(()) => self.notify("Proceso OpenGMK terminado.", false),
+                                        Err(e) => self.notify(e, true),
+                                    }
+                                }
+                            }
+                            ui.label(RichText::new("v0.3.0  •  Ctrl+Enter iniciar").size(10.0).color(palette.text_muted));
                         });
                 });
             });
 
-        // 3. Panel central
+        // 9. Panel central
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(BG_WINDOW)
-                    .inner_margin(egui::Margin::symmetric(20.0, 16.0)),
+                    .fill(palette.bg_window)
+                    .inner_margin(egui::Margin::symmetric(20.0, 14.0)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-                    if let Some((msg, is_error)) = self.status_message.clone() {
-                        let (bg, border, fg) = if is_error {
-                            (Color32::from_rgb(56, 20, 26), Color32::from_rgb(140, 38, 48), ACCENT_RED)
-                        } else {
-                            (Color32::from_rgb(18, 46, 36), Color32::from_rgb(34, 108, 72), ACCENT_GREEN)
-                        };
-                        egui::Frame::none()
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0_f32, border))
-                            .rounding(egui::Rounding::same(8.0))
-                            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(msg).size(12.5).color(fg).strong());
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if action_pill_button(ui, "Ocultar", false).clicked() {
-                                            self.status_message = None;
-                                        }
-                                    });
-                                });
-                            });
-                        ui.add_space(12.0);
-                    }
-
                     match self.current_tab {
-                        Tab::Play => self.render_play_tab(ui, runner_found),
-                        Tab::Saves => self.render_saves_tab(ui),
-                        Tab::Files => self.render_files_tab(ui),
-                        Tab::Shaders => self.render_shaders_tab(ui),
-                        Tab::Settings => self.render_settings_tab(ui),
+                        Tab::Play => self.render_play_tab(ui, runner_found, &palette),
+                        Tab::Saves => self.render_saves_tab(ui, &palette),
+                        Tab::Files => self.render_files_tab(ui, &palette),
+                        Tab::Shaders => self.render_shaders_tab(ui, &palette),
+                        Tab::Settings => self.render_settings_tab(ui, ctx, &palette),
                     }
                 });
             });
+
+        // 10. Toast flotante auto-ocultable en esquina inferior derecha
+        let toast_snapshot = self
+            .toast
+            .as_ref()
+            .map(|t| (t.message.clone(), t.is_error, t.created_at.elapsed().as_secs_f32()));
+        if let Some((msg, is_error, elapsed)) = toast_snapshot {
+            let remain_frac = (1.0 - elapsed / 4.5).clamp(0.0, 1.0);
+            let (bg, border, fg) = if is_error {
+                (Color32::from_rgb(56, 20, 26), Color32::from_rgb(180, 48, 58), palette.accent_red)
+            } else {
+                (Color32::from_rgb(18, 42, 34), Color32::from_rgb(40, 128, 84), palette.accent_green)
+            };
+
+            egui::Area::new(egui::Id::new("floating_toast"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.2_f32, border))
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_max_width(360.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(msg).size(12.0).color(fg).strong());
+                                if action_pill_button(ui, "OK", false, &palette).clicked() {
+                                    self.toast = None;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.5), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(bar_r.min, Vec2::new(bar_r.width() * remain_frac, 2.5)),
+                                1.0,
+                                fg,
+                            );
+                        });
+                });
+        }
+
+        // 11. Modal de confirmación para acciones destructivas
+        self.render_confirm_modal(ctx, &palette);
+
+        // 12. Modal de Tabla de Tipos Pokémon offline
+        if self.show_type_chart {
+            self.render_type_chart_modal(ctx, &palette);
+        }
     }
 }
 
 impl LauncherApp {
-    fn draw_hero_banner(&mut self, ui: &mut egui::Ui, game_ok: bool, game_exe: &Option<PathBuf>, runner_found: bool) {
+    fn draw_hero_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        game_ok: bool,
+        game_exe: &Option<PathBuf>,
+        runner_found: bool,
+        is_running: bool,
+        p: &ThemePalette,
+    ) {
         let width = ui.available_width();
-        let height = 104.0;
+        let height = 98.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
-
-            // Fondo con gradiente GPU suave (azul noche -> carmesí oscuro sutil)
             let mut mesh = egui::Mesh::default();
-            let tl = Color32::from_rgb(19, 29, 48);
-            let tr = Color32::from_rgb(40, 20, 34);
-            let bl = Color32::from_rgb(15, 22, 36);
-            let br = Color32::from_rgb(26, 17, 29);
+            let (tl, tr, bl, br) = if is_running {
+                (
+                    Color32::from_rgb(14, 46, 36),
+                    Color32::from_rgb(18, 34, 48),
+                    Color32::from_rgb(12, 32, 26),
+                    Color32::from_rgb(14, 24, 34),
+                )
+            } else {
+                (p.hero_tl, p.hero_tr, p.hero_bl, p.hero_br)
+            };
 
             let idx = mesh.vertices.len() as u32;
             mesh.colored_vertex(rect.left_top(), tl);
@@ -345,174 +765,182 @@ impl LauncherApp {
             mesh.add_triangle(idx, idx + 2, idx + 3);
             painter.add(egui::Shape::mesh(mesh));
 
-            // Línea de acento superior dorada sutil
             painter.line_segment(
                 [Pos2::new(rect.left() + 1.0, rect.top() + 1.0), Pos2::new(rect.right() - 1.0, rect.top() + 1.0)],
-                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(250, 204, 21, 90)),
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(p.accent_primary.r(), p.accent_primary.g(), p.accent_primary.b(), 100)),
             );
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 78)));
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, p.border_subtle));
         }
 
-        // Contenido superpuesto dentro del rect del Hero
-        let inner = rect.shrink2(Vec2::new(18.0, 14.0));
+        let inner = rect.shrink2(Vec2::new(16.0, 12.0));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("EDICIÓN NATIVA CLEANROOM").size(10.5).color(ACCENT_GOLD).strong());
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("Pokémon Reloaded").size(22.0).color(TEXT_PRIMARY).strong());
+                    ui.label(RichText::new("EDICIÓN NATIVA CLEANROOM").size(10.0).color(p.accent_primary).strong());
+                    ui.add_space(1.0);
+                    ui.label(RichText::new("Pokémon Reloaded").size(21.0).color(p.text_primary).strong());
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        status_dot(ui, if game_ok { ACCENT_GREEN } else { ACCENT_RED });
+                        status_dot(ui, if is_running { p.accent_primary } else if game_ok { p.accent_green } else { p.accent_red });
                         let exe_text = if let Some(exe) = game_exe {
                             exe.file_name().unwrap_or_default().to_string_lossy().to_string()
                         } else {
-                            "No se encontró ejecutable en /game".to_string()
+                            "Arrastra un archivo .ZIP aquí o ve al Importador".to_string()
                         };
-                        ui.label(
-                            RichText::new(exe_text)
-                                .size(12.0)
-                                .color(if game_ok { TEXT_SECONDARY } else { ACCENT_RED }),
-                        );
+                        ui.label(RichText::new(exe_text).size(12.0).color(if game_ok { p.text_secondary } else { p.accent_red }));
                     });
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.vertical(|ui| {
-                        ui.add_space(22.0);
-                        if !game_ok {
-                            if action_pill_button(ui, "Ir a Importar .ZIP", true).clicked() {
-                                self.current_tab = Tab::Files;
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if action_pill_button(ui, "Tabla de Tipos", false, p).clicked() {
+                                self.show_type_chart = !self.show_type_chart;
                             }
-                        } else {
-                            let ready = game_ok && runner_found;
-                            let (badge_bg, badge_border, badge_fg, badge_txt) = if ready {
-                                (Color32::from_rgb(18, 62, 42), Color32::from_rgb(34, 197, 94), Color32::from_rgb(187, 247, 208), "LISTO PARA JUGAR")
+                            if !game_ok {
+                                if action_pill_button(ui, "Importar .ZIP", true, p).clicked() {
+                                    self.switch_tab(Tab::Files);
+                                }
                             } else {
-                                (Color32::from_rgb(68, 22, 26), Color32::from_rgb(239, 68, 68), Color32::from_rgb(254, 202, 202), "FALTA RUNNER")
-                            };
-                            egui::Frame::none()
-                                .fill(badge_bg)
-                                .stroke(Stroke::new(1.0_f32, badge_border))
-                                .rounding(egui::Rounding::same(6.0))
-                                .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(badge_txt).size(10.5).color(badge_fg).strong());
-                                });
-                        }
+                                let ready = game_ok && runner_found;
+                                let (badge_bg, badge_border, badge_fg, badge_txt) = if is_running {
+                                    (Color32::from_rgb(18, 56, 44), Color32::from_rgb(34, 197, 94), Color32::from_rgb(187, 247, 208), "EN EJECUCIÓN")
+                                } else if ready {
+                                    (Color32::from_rgb(18, 62, 42), Color32::from_rgb(34, 197, 94), Color32::from_rgb(187, 247, 208), "LISTO PARA JUGAR")
+                                } else {
+                                    (Color32::from_rgb(68, 22, 26), Color32::from_rgb(239, 68, 68), Color32::from_rgb(254, 202, 202), "FALTA RUNNER")
+                                };
+                                egui::Frame::none()
+                                    .fill(badge_bg)
+                                    .stroke(Stroke::new(1.0_f32, badge_border))
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(badge_txt).size(10.5).color(badge_fg).strong());
+                                    });
+                            }
+                        });
                     });
                 });
             });
         });
     }
 
-    fn render_play_tab(&mut self, ui: &mut egui::Ui, runner_found: bool) {
+    fn render_play_tab(&mut self, ui: &mut egui::Ui, runner_found: bool, p: &ThemePalette) {
         let (game_ok, game_exe) = GameImporter::check_game_folder(&self.config.game_path);
+        let is_running = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
 
-        self.draw_hero_banner(ui, game_ok, &game_exe, runner_found);
-        ui.add_space(12.0);
+        self.draw_hero_banner(ui, game_ok, &game_exe, runner_found, is_running, p);
+        ui.add_space(10.0);
 
-        // Fila simétrica de 2 columnas (50% / 50%) con altura fija compacta para dejar el botón Play siempre visible
+        if !game_ok {
+            Self::card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_kicker(ui, "PRIMEROS PASOS (ONBOARDING 1-2-3)", p.accent_primary);
+                ui.add_space(4.0);
+                ui.label(RichText::new("1. Arrastra tu archivo .zip oficial de Pokémon Reloaded sobre esta ventana o ábrelo en Importador.").size(12.0).color(p.text_secondary));
+                ui.label(RichText::new("2. Elige tu tasa de FPS preferida (60 FPS recomendado o 120 FPS).").size(12.0).color(p.text_secondary));
+                ui.label(RichText::new("3. Presiona INICIAR: tus partidas se respaldan automáticamente antes de abrir el juego.").size(12.0).color(p.text_secondary));
+            });
+            ui.add_space(10.0);
+        }
+
         let active_save = self.saves.iter().max_by_key(|s| s.last_modified).cloned();
         ui.columns(2, |cols| {
-            // Columna Izquierda: Ficha de Entrenador y Caché
-            Self::card_frame().show(&mut cols[0], |ui| {
+            // Columna Izquierda: Ficha de Entrenador y Tiempo
+            Self::card_frame(p).show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
-                ui.set_height(192.0);
+                ui.set_height(198.0);
 
-                section_kicker(ui, "FICHA DE ENTRENADOR", ACCENT_CYAN);
-                ui.add_space(8.0);
+                section_kicker(ui, "FICHA DE ENTRENADOR", p.accent_secondary);
+                ui.add_space(6.0);
 
                 if let Some(save) = active_save {
+                    let unsaved_changes = self
+                        .stats
+                        .last_known_save_hashes
+                        .get(&save.slot)
+                        .map(|h| h != &save.digest_hex)
+                        .unwrap_or(true);
+
                     ui.horizontal(|ui| {
-                        status_dot(ui, ACCENT_CYAN);
-                        ui.label(
-                            RichText::new(format!("Ranura #{}", save.slot))
-                                .size(15.0)
-                                .color(TEXT_PRIMARY)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!("({} KB)", (save.file_size + 1023) / 1024))
-                                .size(12.0)
-                                .color(TEXT_SECONDARY),
-                        );
+                        status_dot(ui, p.accent_secondary);
+                        ui.label(RichText::new(format!("Ranura #{}", save.slot)).size(15.0).color(p.text_primary).strong());
+                        ui.label(RichText::new(format!("({} KB)", (save.file_size + 1023) / 1024)).size(11.5).color(p.text_secondary));
+                        if unsaved_changes {
+                            ui.label(RichText::new("• Sin copia nueva").size(10.5).color(p.accent_primary));
+                        }
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     ui.label(
-                        RichText::new(format!("Último guardado: {}", Self::format_relative_time(save.last_modified)))
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
+                        RichText::new(format!("Guardado: {}", Self::format_relative_time(save.last_modified)))
+                            .size(11.5)
+                            .color(p.text_secondary),
                     );
-                    let preview_hash = if save.digest_hex.len() >= 12 {
-                        &save.digest_hex[..12]
-                    } else {
-                        &save.digest_hex
-                    };
-                    ui.label(
-                        RichText::new(format!("SHA-256: {}...", preview_hash))
-                            .size(11.0)
-                            .monospace()
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(10.0);
+                    if let Some(note) = self.stats.slot_notes.get(&save.slot) {
+                        if !note.trim().is_empty() {
+                            ui.label(RichText::new(format!("Nota: {}", note.trim())).size(11.0).color(p.accent_primary));
+                        }
+                    }
+                    let preview_hash = if save.digest_hex.len() >= 12 { &save.digest_hex[..12] } else { &save.digest_hex };
+                    ui.label(RichText::new(format!("SHA-256: {}...", preview_hash)).size(10.5).monospace().color(p.text_muted));
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if action_pill_button(ui, "Respaldar", false).clicked() {
-                            let backups_dir = PathBuf::from("backups");
-                            match SaveManager::create_automatic_backup(&save.path, &backups_dir) {
-                                Ok(p) => {
-                                    self.status_message = Some((
-                                        format!("Copia creada: {}", p.file_name().unwrap_or_default().to_string_lossy()),
-                                        false,
-                                    ));
+                        if action_pill_button(ui, "Respaldar", false, p).clicked() {
+                            match SaveManager::create_automatic_backup(&save.path, &self.config.backups_dir) {
+                                Ok(bk) => {
+                                    self.stats.last_known_save_hashes.insert(save.slot, save.digest_hex.clone());
+                                    let _ = self.stats.save();
+                                    self.backups = SaveManager::scan_backups(&self.config.backups_dir);
+                                    self.notify(format!("Backup creado: {}", bk.file_name().unwrap_or_default().to_string_lossy()), false);
                                 }
-                                Err(e) => {
-                                    self.status_message = Some((format!("Error en respaldo: {}", e), true));
-                                }
+                                Err(e) => self.notify(format!("Error en respaldo: {}", e), true),
                             }
                         }
-                        if action_pill_button(ui, "Ver todas", false).clicked() {
-                            self.current_tab = Tab::Saves;
+                        if action_pill_button(ui, "Partidas", false, p).clicked() {
+                            self.switch_tab(Tab::Saves);
                         }
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                 } else {
                     ui.horizontal(|ui| {
-                        status_dot(ui, ACCENT_GOLD);
-                        ui.label(RichText::new("Nueva aventura").size(14.5).color(TEXT_PRIMARY).strong());
+                        status_dot(ui, p.accent_primary);
+                        ui.label(RichText::new("Nueva aventura").size(14.5).color(p.text_primary).strong());
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Aún no hay partidas (.sav) en la carpeta del juego. Al guardar por primera vez se activará el respaldo atómico.")
+                        RichText::new("Sin archivos .sav aún. Al guardar dentro del juego se activará la protección atómica SHA-256.")
                             .size(12.0)
-                            .color(TEXT_SECONDARY),
+                            .color(p.text_secondary),
                     );
-                    ui.add_space(34.0);
+                    ui.add_space(28.0);
                 }
 
-                ui.horizontal(|ui| {
-                    status_dot(ui, if self.cache.is_validated { ACCENT_GREEN } else { ACCENT_GOLD });
-                    let cache_txt = if self.cache.is_validated {
-                        format!("Caché CRC32 lista ({} recursos)", self.cache.asset_count)
-                    } else {
-                        "Caché CRC32: verificación en próximo inicio".to_string()
-                    };
-                    ui.label(RichText::new(cache_txt).size(11.0).color(TEXT_MUTED));
-                });
+                let play_summary = if self.stats.session_count > 0 {
+                    format!(
+                        "Tiempo jugado: {} ({} sesiones)",
+                        format_duration(self.stats.total_play_seconds),
+                        self.stats.session_count
+                    )
+                } else {
+                    "Sin sesiones registradas aún".to_string()
+                };
+                ui.label(RichText::new(play_summary).size(11.0).color(p.text_muted));
             });
 
-            // Columna Derecha: Pacing y Shaders Rápidos
-            Self::card_frame().show(&mut cols[1], |ui| {
+            // Columna Derecha: Pacing y Perfiles Rápidos
+            Self::card_frame(p).show(&mut cols[1], |ui| {
                 ui.set_width(ui.available_width());
-                ui.set_height(192.0);
+                ui.set_height(198.0);
 
-                section_kicker(ui, "RENDIMIENTO OPEN GMK", ACCENT_GOLD);
-                ui.add_space(8.0);
+                section_kicker(ui, "RENDIMIENTO OPEN GMK", p.accent_primary);
+                ui.add_space(6.0);
 
                 let row1 = [(FpsMode::Native30, "30 FPS"), (FpsMode::Fps60, "60 FPS (Rec.)"), (FpsMode::Fps120, "120 FPS")];
                 ui.horizontal(|ui| {
                     for (mode, label) in row1 {
-                        if action_pill_button(ui, label, self.config.fps_mode == mode).clicked() {
+                        if action_pill_button(ui, label, self.config.fps_mode == mode, p).clicked() {
                             self.config.fps_mode = mode;
                             let _ = self.config.save();
                         }
@@ -522,40 +950,59 @@ impl LauncherApp {
                 let row2 = [(FpsMode::AutoVsync, "Auto VSync"), (FpsMode::Uncapped, "Sin Límite")];
                 ui.horizontal(|ui| {
                     for (mode, label) in row2 {
-                        if action_pill_button(ui, label, self.config.fps_mode == mode).clicked() {
+                        if action_pill_button(ui, label, self.config.fps_mode == mode, p).clicked() {
                             self.config.fps_mode = mode;
                             let _ = self.config.save();
                         }
                     }
                 });
 
-                ui.add_space(10.0);
-                if animated_toggle(ui, &mut self.config.show_fps, "Mostrar contador FPS (-F)", None) {
+                ui.add_space(8.0);
+                if animated_toggle(ui, &mut self.config.show_fps, "Mostrar contador FPS (-F)", None, p) {
                     let _ = self.config.save();
                 }
 
-                ui.add_space(18.0);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Perfil:").size(11.0).color(p.text_muted));
+                    if action_pill_button(ui, "Fluido", false, p).clicked() {
+                        self.config.fps_mode = FpsMode::Fps120;
+                        self.config.crt_enabled = false;
+                        self.config.gb_enabled = false;
+                        let _ = self.config.save();
+                        let _ = ModsManager::sync_with_config(&self.config);
+                        self.notify("Perfil Fluido 120 FPS aplicado.", false);
+                    }
+                    if action_pill_button(ui, "Retro CRT", false, p).clicked() {
+                        self.config.fps_mode = FpsMode::Fps60;
+                        self.config.crt_enabled = true;
+                        self.config.gb_enabled = false;
+                        let _ = self.config.save();
+                        let _ = ModsManager::sync_with_config(&self.config);
+                        self.notify("Perfil Retro CRT aplicado.", false);
+                    }
+                });
+
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let shader_label = match (self.config.crt_enabled, self.config.gb_enabled) {
                         (true, true) => "Filtros: CRT + DMG",
                         (true, false) => "Filtro: CRT Retro",
                         (false, true) => "Filtro: Game Boy DMG",
-                        (false, false) => "Filtros: Desactivados",
+                        (false, false) => "Filtros: Nativos",
                     };
-                    ui.label(RichText::new(shader_label).size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new(shader_label).size(11.0).color(p.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if action_pill_button(ui, "Configurar", false).clicked() {
-                            self.current_tab = Tab::Shaders;
+                        if action_pill_button(ui, "Shaders", false, p).clicked() {
+                            self.switch_tab(Tab::Shaders);
                         }
                     });
                 });
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // Dock inferior de lanzamiento
-        let is_running = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
         let can_launch = !is_running && game_ok && runner_found;
         let btn_label = if is_running {
             "JUEGO EN EJECUCIÓN (SEGUNDO PLANO)"
@@ -567,195 +1014,344 @@ impl LauncherApp {
             "INICIAR POKÉMON RELOADED"
         };
 
-        if animated_play_button(ui, can_launch, is_running, btn_label).clicked() && can_launch {
+        if animated_play_button(ui, can_launch, is_running, btn_label, p).clicked() && can_launch {
             self.launch_game();
         }
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("Al iniciar, el launcher libera CPU y GPU automáticamente en segundo plano y reaparece al salir.")
+                RichText::new("Ctrl+Enter para iniciar • Arrastra .zip, .sav o .team aquí en cualquier momento")
                     .size(11.0)
-                    .color(TEXT_MUTED),
+                    .color(p.text_muted),
             );
         });
 
-        if let RunnerStatus::Crashed { exit_code, error_summary } = self.supervisor.status() {
-            ui.add_space(12.0);
-            Self::card_frame().show(ui, |ui| {
+        if let RunnerStatus::Crashed { exit_code, error_summary } = self.supervisor.status().clone() {
+            ui.add_space(10.0);
+            Self::card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("El proceso finalizó con código de error {}", exit_code))
-                        .color(ACCENT_RED)
-                        .strong(),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("OpenGMK finalizó con código {}", exit_code))
+                            .color(p.accent_red)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_pill_button(ui, "Copiar reporte", false, p).clicked() {
+                            let full_report = format!(
+                                "Launcher v0.3.0 | ExitCode: {} | Cmd: {}\n\n{}",
+                                exit_code,
+                                EngineSupervisor::build_command_preview(&self.config),
+                                error_summary
+                            );
+                            ui.ctx().copy_text(full_report);
+                            self.notify("Reporte técnico copiado al portapapeles.", false);
+                        }
+                    });
+                });
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
-                    ui.label(RichText::new(error_summary).monospace().size(11.5).color(TEXT_SECONDARY));
+                egui::ScrollArea::vertical().max_height(72.0).show(ui, |ui| {
+                    ui.label(RichText::new(error_summary).monospace().size(11.0).color(p.text_secondary));
                 });
             });
         }
     }
 
-    fn render_saves_tab(&mut self, ui: &mut egui::Ui) {
-        Self::card_frame().show(ui, |ui| {
+    fn render_saves_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "GESTIÓN DE PARTIDAS", ACCENT_CYAN);
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Copias atómicas con verificación SHA-256 y respaldo automático previo a cada sesión.")
-                    .size(12.5)
-                    .color(TEXT_SECONDARY),
-            );
-            ui.add_space(10.0);
+            section_kicker(ui, "PARTIDAS, BACKUPS Y EQUIPO CLEAN-ROOM", p.accent_secondary);
+            ui.add_space(6.0);
 
-            ui.horizontal(|ui| {
-                if action_pill_button(ui, "Actualizar lista", false).clicked() {
-                    self.refresh_saves();
+            ui.horizontal_wrapped(|ui| {
+                if action_pill_button(ui, "Ranuras activas", self.saves_subtab == SavesSubTab::ActiveSlots, p).clicked() {
+                    self.saves_subtab = SavesSubTab::ActiveSlots;
                 }
-                if action_pill_button(ui, "Abrir /game", false).clicked() {
-                    let _ = std::process::Command::new("explorer").arg(&self.config.game_path).spawn();
+                if action_pill_button(ui, &format!("Historial /backups ({})", self.backups.len()), self.saves_subtab == SavesSubTab::BackupsHistory, p).clicked() {
+                    self.backups = SaveManager::scan_backups(&self.config.backups_dir);
+                    self.saves_subtab = SavesSubTab::BackupsHistory;
                 }
-                if action_pill_button(ui, "Abrir /backups", false).clicked() {
-                    let _ = std::fs::create_dir_all("backups");
-                    let _ = std::process::Command::new("explorer").arg("backups").spawn();
+                if action_pill_button(ui, "Respaldar todo", true, p).clicked() {
+                    let res = SaveManager::backup_all_active_saves(&self.config.game_path, &self.config.backups_dir);
+                    let ok = res.iter().filter(|r| r.is_ok()).count();
+                    for s in &self.saves {
+                        self.stats.last_known_save_hashes.insert(s.slot, s.digest_hex.clone());
+                    }
+                    let _ = self.stats.save();
+                    self.backups = SaveManager::scan_backups(&self.config.backups_dir);
+                    self.notify(format!("Se crearon {} copias en /backups.", ok), false);
                 }
-                if action_pill_button(ui, "Respaldar todo ahora", true).clicked() {
-                    let backups_dir = PathBuf::from("backups");
-                    let results = SaveManager::backup_all_active_saves(&self.config.game_path, &backups_dir);
-                    let count = results.iter().filter(|r| r.is_ok()).count();
-                    self.status_message = Some((format!("Se crearon {} copias de seguridad en /backups.", count), false));
+                if action_pill_button(ui, "Exportar .ZIP portátil", false, p).clicked() {
+                    if let Some(out) = rfd::FileDialog::new()
+                        .set_file_name("reloaded_partidas_portatil.zip")
+                        .add_filter("ZIP", &["zip"])
+                        .save_file()
+                    {
+                        match SaveManager::export_portable_saves_zip(&self.config.game_path, &self.config.backups_dir, &out) {
+                            Ok(n) => self.notify(format!("Paquete exportado con {} archivos.", n), false),
+                            Err(e) => self.notify(format!("Error exportando: {}", e), true),
+                        }
+                    }
+                }
+                if action_pill_button(ui, "Importar .sav", false, p).clicked() {
+                    if let Some(src) = rfd::FileDialog::new().add_filter("Partida", &["sav"]).pick_file() {
+                        let slot = self.clone_target_slot.clamp(1, 10);
+                        match SaveManager::clone_save_slot(&src, &self.config.game_path, slot) {
+                            Ok(_) => {
+                                self.refresh_all();
+                                self.notify(format!("Partida importada en Ranura #{}.", slot), false);
+                            }
+                            Err(e) => self.notify(format!("Error importando: {}", e), true),
+                        }
+                    }
+                }
+                if action_pill_button(ui, "Validar .TEAM", false, p).clicked() {
+                    if let Some(src) = rfd::FileDialog::new().add_filter("Equipo Reloaded", &["team", "TEAM"]).pick_file() {
+                        self.inspect_team_file(&src);
+                    }
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Filtro:").size(12.0).color(p.text_muted));
+                ui.add(egui::TextEdit::singleline(&mut self.saves_filter).desired_width(180.0).hint_text("Ranura, nota o hash..."));
+                ui.add_space(8.0);
+                ui.label(RichText::new("Ranura destino:").size(12.0).color(p.text_muted));
+                ui.add(egui::DragValue::new(&mut self.clone_target_slot).range(1..=10));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_pill_button(ui, "Abrir /backups", false, p).clicked() {
+                        let _ = std::fs::create_dir_all(&self.config.backups_dir);
+                        let _ = std::process::Command::new("explorer").arg(&self.config.backups_dir).spawn();
+                    }
+                    if action_pill_button(ui, "Abrir /game", false, p).clicked() {
+                        let _ = std::process::Command::new("explorer").arg(&self.config.game_path).spawn();
+                    }
+                });
+            });
+
+            if let Some(team_msg) = &self.last_team_report {
+                ui.add_space(6.0);
+                ui.label(RichText::new(team_msg).size(12.0).color(p.accent_primary).strong());
+            }
+
+            ui.add_space(6.0);
             if animated_toggle(
                 ui,
                 &mut self.config.auto_backup_saves,
-                "Respaldo automático antes de iniciar",
-                Some("Guarda una copia íntegra en /backups cada vez que presionas Iniciar"),
+                "Respaldo atómico automático antes de iniciar",
+                None,
+                p,
             ) {
                 let _ = self.config.save();
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+        let q = self.saves_filter.trim().to_lowercase();
 
-        if self.saves.is_empty() {
-            Self::card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("No se detectaron archivos .sav en la carpeta del juego configurada.")
-                        .size(12.5)
-                        .color(TEXT_SECONDARY),
-                );
-            });
-        } else {
-            for save in self.saves.clone() {
-                Self::card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        status_dot(ui, ACCENT_CYAN);
-                        ui.label(RichText::new(format!("Ranura #{}", save.slot)).strong().size(14.0).color(TEXT_PRIMARY));
-                        ui.label(
-                            RichText::new(format!(
-                                "•  {} KB  •  {}",
-                                (save.file_size + 1023) / 1024,
-                                Self::format_relative_time(save.last_modified)
-                            ))
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_pill_button(ui, "Respaldar ranura", false).clicked() {
-                                let backups_dir = PathBuf::from("backups");
-                                match SaveManager::create_automatic_backup(&save.path, &backups_dir) {
-                                    Ok(p) => {
-                                        self.status_message = Some((
-                                            format!("Backup creado: {}", p.file_name().unwrap_or_default().to_string_lossy()),
-                                            false,
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        self.status_message = Some((format!("Error: {}", e), true));
-                                    }
-                                }
-                            }
-                        });
+        match self.saves_subtab {
+            SavesSubTab::ActiveSlots => {
+                if self.saves.is_empty() {
+                    Self::card_frame(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("No hay archivos .sav en la carpeta del juego.").size(12.5).color(p.text_secondary));
                     });
-                    ui.add_space(2.0);
-                    let preview = if save.digest_hex.len() >= 16 { &save.digest_hex[..16] } else { &save.digest_hex };
-                    ui.label(
-                        RichText::new(format!("SHA-256: {}...  |  {}", preview, save.path.to_string_lossy()))
-                            .size(11.0)
-                            .monospace()
-                            .color(TEXT_MUTED),
-                    );
-                });
-                ui.add_space(8.0);
+                } else {
+                    for save in self.saves.clone() {
+                        let note = self.stats.slot_notes.get(&save.slot).cloned().unwrap_or_default();
+                        if !q.is_empty()
+                            && !format!("ranura {}", save.slot).contains(&q)
+                            && !save.digest_hex.to_lowercase().contains(&q)
+                            && !note.to_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        let stripe_col = match save.slot % 4 {
+                            1 => p.accent_secondary,
+                            2 => p.accent_primary,
+                            3 => p.accent_green,
+                            _ => Color32::from_rgb(192, 132, 252),
+                        };
+
+                        Self::card_frame(p).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                status_dot(ui, stripe_col);
+                                ui.label(RichText::new(format!("Ranura #{}", save.slot)).strong().size(14.0).color(p.text_primary));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "•  {} KB  •  {}",
+                                        (save.file_size + 1023) / 1024,
+                                        Self::format_relative_time(save.last_modified)
+                                    ))
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if action_pill_button(ui, "Papelera", false, p).clicked() {
+                                        self.pending_confirm = Some(PendingConfirm::TrashSave {
+                                            save_path: save.path.clone(),
+                                            slot: save.slot,
+                                        });
+                                    }
+                                    if action_pill_button(ui, &format!("Clonar a #{}", self.clone_target_slot), false, p).clicked() {
+                                        match SaveManager::clone_save_slot(&save.path, &self.config.game_path, self.clone_target_slot) {
+                                            Ok(_) => {
+                                                self.refresh_all();
+                                                self.notify(format!("Ranura #{} clonada en Ranura #{}.", save.slot, self.clone_target_slot), false);
+                                            }
+                                            Err(e) => self.notify(format!("Error clonando: {}", e), true),
+                                        }
+                                    }
+                                    if action_pill_button(ui, "Respaldar", true, p).clicked() {
+                                        match SaveManager::create_automatic_backup(&save.path, &self.config.backups_dir) {
+                                            Ok(bk) => {
+                                                self.stats.last_known_save_hashes.insert(save.slot, save.digest_hex.clone());
+                                                let _ = self.stats.save();
+                                                self.backups = SaveManager::scan_backups(&self.config.backups_dir);
+                                                self.notify(format!("Backup creado: {}", bk.file_name().unwrap_or_default().to_string_lossy()), false);
+                                            }
+                                            Err(e) => self.notify(format!("Error: {}", e), true),
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Nota:").size(11.5).color(p.text_muted));
+                                let mut edit_note = note;
+                                if ui.add(egui::TextEdit::singleline(&mut edit_note).desired_width(260.0).hint_text("Ej. Antes de Liga Pokémon...")).changed() {
+                                    self.stats.slot_notes.insert(save.slot, edit_note);
+                                    let _ = self.stats.save();
+                                }
+                                let preview = if save.digest_hex.len() >= 14 { &save.digest_hex[..14] } else { &save.digest_hex };
+                                ui.label(RichText::new(format!("SHA-256: {}...", preview)).size(11.0).monospace().color(p.text_muted));
+                            });
+                        });
+                        ui.add_space(8.0);
+                    }
+                }
+            }
+            SavesSubTab::BackupsHistory => {
+                if self.backups.is_empty() {
+                    Self::card_frame(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Todavía no hay copias en /backups.").size(12.5).color(p.text_secondary));
+                    });
+                } else {
+                    for bk in self.backups.clone() {
+                        if !q.is_empty()
+                            && !bk.file_name.to_lowercase().contains(&q)
+                            && !bk.digest_hex.to_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        let is_pinned = self.stats.pinned_backups.contains(&bk.file_name);
+                        Self::card_frame(p).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                status_dot(ui, if is_pinned { p.accent_primary } else { p.accent_green });
+                                ui.label(RichText::new(&bk.file_name).size(12.5).color(p.text_primary).strong());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "({} KB • {})",
+                                        (bk.file_size + 1023) / 1024,
+                                        Self::format_relative_time(bk.last_modified)
+                                    ))
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let slot = bk.inferred_slot.unwrap_or(self.clone_target_slot).clamp(1, 10);
+                                    if action_pill_button(ui, &format!("Restaurar a #{}", slot), false, p).clicked() {
+                                        self.pending_confirm = Some(PendingConfirm::RestoreBackup {
+                                            backup_path: bk.path.clone(),
+                                            backup_name: bk.file_name.clone(),
+                                            target_slot: slot,
+                                        });
+                                    }
+                                    if action_pill_button(ui, if is_pinned { "Protegido" } else { "Proteger" }, is_pinned, p).clicked() {
+                                        let now_pin = self.stats.toggle_pin_backup(&bk.file_name);
+                                        self.notify(
+                                            if now_pin { "Backup protegido contra limpieza automática." } else { "Protección retirada." },
+                                            false,
+                                        );
+                                    }
+                                });
+                            });
+                            let preview = if bk.digest_hex.len() >= 16 { &bk.digest_hex[..16] } else { &bk.digest_hex };
+                            ui.label(RichText::new(format!("SHA-256: {}...", preview)).size(10.5).monospace().color(p.text_muted));
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
             }
         }
     }
 
-    fn render_files_tab(&mut self, ui: &mut egui::Ui) {
-        Self::card_frame().show(ui, |ui| {
+    fn render_files_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "IMPORTADOR DE ARCHIVOS", ACCENT_GOLD);
+            section_kicker(ui, "IMPORTADOR ASÍNCRONO DE ARCHIVOS", p.accent_primary);
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Extrae tu copia oficial de Pokémon Reloaded (.zip) en la carpeta aislada del launcher.")
+                RichText::new("Extrae tu archivo .zip oficial de Pokémon Reloaded sin congelar el launcher o suéltalo directamente sobre la ventana.")
                     .size(12.5)
-                    .color(TEXT_SECONDARY),
+                    .color(p.text_secondary),
             );
             ui.add_space(10.0);
 
-            let local_zips: Vec<PathBuf> = std::fs::read_dir(".")
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .map(|e| e.path())
-                        .filter(|p| p.extension().map_or(false, |ext| ext.eq_ignore_ascii_case("zip")))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if let Some(zip_file) = local_zips.first() {
-                ui.horizontal(|ui| {
-                    status_dot(ui, ACCENT_GREEN);
-                    ui.label(RichText::new("Archivo ZIP detectado en raíz:").color(ACCENT_GREEN).strong());
-                    ui.label(
-                        RichText::new(zip_file.file_name().unwrap_or_default().to_string_lossy())
-                            .size(12.5)
-                            .color(TEXT_PRIMARY),
+            if let Some(arc) = &self.async_import {
+                if let Ok(guard) = arc.lock() {
+                    let frac = if guard.total_files > 0 {
+                        guard.done_files as f32 / guard.total_files as f32
+                    } else {
+                        0.0
+                    };
+                    let cap = format!(
+                        "Extrayendo {}/{} ({:.0}%) — {}",
+                        guard.done_files,
+                        guard.total_files,
+                        frac * 100.0,
+                        guard.current_file
                     );
-                });
-                ui.add_space(6.0);
-                if action_pill_button(ui, "Extraer e instalar este ZIP", true).clicked() {
-                    match GameImporter::extract_game_zip(zip_file, &self.config.game_path, &mut self.cache) {
-                        Ok(count) => {
-                            self.status_message = Some((format!("Instalación completada ({} archivos extraídos).", count), false));
-                            self.refresh_saves();
-                        }
-                        Err(e) => {
-                            self.status_message = Some((format!("Error extrayendo ZIP: {}", e), true));
-                        }
-                    }
+                    animated_progress_bar(ui, frac, &cap, p);
                 }
-                ui.add_space(8.0);
-            }
+                ui.add_space(10.0);
+            } else {
+                let local_zips: Vec<PathBuf> = std::fs::read_dir(".")
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| p.extension().map_or(false, |ext| ext.eq_ignore_ascii_case("zip")))
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
-            if action_pill_button(ui, "Seleccionar otro archivo .ZIP...", false).clicked() {
-                if let Some(file_path) = rfd::FileDialog::new()
-                    .add_filter("Archivo comprimido", &["zip"])
-                    .pick_file()
-                {
-                    match GameImporter::extract_game_zip(&file_path, &self.config.game_path, &mut self.cache) {
-                        Ok(count) => {
-                            self.status_message = Some((format!("Extracción completada ({} archivos extraídos).", count), false));
-                            self.refresh_saves();
-                        }
-                        Err(e) => {
-                            self.status_message = Some((format!("Error extrayendo ZIP: {}", e), true));
-                        }
+                if let Some(zip_file) = local_zips.first() {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, p.accent_green);
+                        ui.label(RichText::new("ZIP detectado en raíz:").color(p.accent_green).strong());
+                        ui.label(RichText::new(zip_file.file_name().unwrap_or_default().to_string_lossy()).size(12.5).color(p.text_primary));
+                    });
+                    ui.add_space(6.0);
+                    if action_pill_button(ui, "Extraer e instalar este ZIP", true, p).clicked() {
+                        self.async_import = Some(GameImporter::start_async_zip_extract(
+                            zip_file.clone(),
+                            self.config.game_path.clone(),
+                        ));
+                    }
+                    ui.add_space(8.0);
+                }
+
+                if action_pill_button(ui, "Seleccionar archivo .ZIP...", false, p).clicked() {
+                    if let Some(file_path) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).pick_file() {
+                        self.async_import = Some(GameImporter::start_async_zip_extract(
+                            file_path,
+                            self.config.game_path.clone(),
+                        ));
                     }
                 }
             }
@@ -763,82 +1359,123 @@ impl LauncherApp {
 
         ui.add_space(12.0);
 
-        Self::card_frame().show(ui, |ui| {
+        Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "CACHÉ DE INTEGRIDAD CRC32", ACCENT_CYAN);
+            section_kicker(ui, "CACHÉ E INTEGRIDAD DE ARCHIVOS", p.accent_secondary);
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(
-                    "Último hash: {}",
+                    "Hash registrado: {}",
                     if self.cache.last_zip_or_dir_hash.is_empty() { "Ninguno" } else { &self.cache.last_zip_or_dir_hash }
                 ))
                 .size(12.0)
                 .monospace()
-                .color(TEXT_SECONDARY),
+                .color(p.text_secondary),
             );
-            ui.label(RichText::new(format!("Recursos verificados: {}", self.cache.asset_count)).size(12.5).color(TEXT_SECONDARY));
-            ui.label(
-                RichText::new(format!(
-                    "Arranque rápido activo: {}",
-                    if self.cache.is_validated { "Sí" } else { "No" }
-                ))
-                .size(12.5)
-                .color(TEXT_SECONDARY),
-            );
-            ui.add_space(8.0);
-            if action_pill_button(ui, "Forzar verificación completa (-S)", false).clicked() {
-                self.cache.is_validated = false;
-                let _ = self.cache.save();
-                self.status_message = Some(("Verificación completa programada para el próximo arranque.".to_string(), false));
+            ui.label(RichText::new(format!("Recursos validados: {}", self.cache.asset_count)).size(12.5).color(p.text_secondary));
+            if let Some((cnt, crc)) = &self.dir_manifest_summary {
+                ui.label(RichText::new(format!("Escaneo en /game: {} archivos • Manifiesto CRC {}", cnt, crc)).size(12.0).color(p.accent_green));
             }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if action_pill_button(ui, "Verificar manifiesto /game", false, p).clicked() {
+                    let (cnt, crc) = GameImporter::compute_dir_manifest_crc(&self.config.game_path);
+                    self.dir_manifest_summary = Some((cnt, crc.clone()));
+                    let _ = self.cache.mark_validated(crc, cnt);
+                    self.notify(format!("Carpeta /game verificada ({} archivos).", cnt), false);
+                }
+                if action_pill_button(ui, "Invalidar caché", false, p).clicked() {
+                    self.cache.is_validated = false;
+                    let _ = self.cache.save();
+                    self.notify("Caché reiniciada.", false);
+                }
+            });
         });
     }
 
-    fn render_shaders_tab(&mut self, ui: &mut egui::Ui) {
-        draw_shader_preview(
+    fn render_shaders_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        draw_shader_preview_split(
             ui,
             self.config.crt_enabled,
             self.config.crt_curvature,
             self.config.crt_scanline,
+            self.config.crt_vignette,
+            self.config.crt_brightness,
             self.config.gb_enabled,
+            &mut self.shader_split_ratio,
+            p,
         );
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        Self::card_frame().show(ui, |ui| {
+        Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "FILTRO CRT RETRO", ACCENT_CYAN);
+            section_kicker(ui, "FILTRO CRT RETRO (OPENGMK)", p.accent_secondary);
             ui.add_space(4.0);
             animated_toggle(
                 ui,
                 &mut self.config.crt_enabled,
-                "Activar efecto de tubo catódico (CRT)",
-                Some("Añade scanlines, curvatura de pantalla y resplandor arcade en tiempo real"),
+                "Activar efecto CRT Retro",
+                Some("Arrastra el divisor del monitor de arriba para comparar Nativo vs CRT"),
+                p,
             );
 
             if self.config.crt_enabled {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Curvatura:").size(12.5).color(TEXT_SECONDARY));
-                    ui.add(egui::Slider::new(&mut self.config.crt_curvature, 0.0..=0.10).step_by(0.005));
+                ui.columns(2, |cols| {
+                    cols[0].horizontal(|ui| {
+                        ui.label(RichText::new("Curvatura:").size(12.0).color(p.text_secondary));
+                        ui.add(egui::Slider::new(&mut self.config.crt_curvature, 0.0..=0.10).step_by(0.005));
+                    });
+                    cols[1].horizontal(|ui| {
+                        ui.label(RichText::new("Scanlines:").size(12.0).color(p.text_secondary));
+                        ui.add(egui::Slider::new(&mut self.config.crt_scanline, 0.0..=0.80).step_by(0.05));
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Scanlines:").size(12.5).color(TEXT_SECONDARY));
-                    ui.add(egui::Slider::new(&mut self.config.crt_scanline, 0.0..=0.80).step_by(0.05));
+                ui.columns(2, |cols| {
+                    cols[0].horizontal(|ui| {
+                        ui.label(RichText::new("Viñeta:").size(12.0).color(p.text_secondary));
+                        ui.add(egui::Slider::new(&mut self.config.crt_vignette, 0.0..=0.50).step_by(0.02));
+                    });
+                    cols[1].horizontal(|ui| {
+                        ui.label(RichText::new("Brillo:").size(12.0).color(p.text_secondary));
+                        ui.add(egui::Slider::new(&mut self.config.crt_brightness, 0.70..=1.35).step_by(0.05));
+                    });
+                });
+                ui.columns(2, |cols| {
+                    cols[0].horizontal(|ui| {
+                        ui.label(RichText::new("Aberración:").size(12.0).color(p.text_secondary));
+                        ui.add(egui::Slider::new(&mut self.config.crt_aberration, 0.0..=0.01).step_by(0.0005));
+                    });
+                    cols[1].horizontal(|ui| {
+                        ui.label(RichText::new("Saturación:").size(12.0).color(p.text_secondary));
+                        ui.add(egui::Slider::new(&mut self.config.crt_saturation, 0.50..=1.50).step_by(0.05));
+                    });
                 });
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Presets:").size(12.5).color(TEXT_MUTED));
-                    if action_pill_button(ui, "Sutil", false).clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Presets:").size(12.0).color(p.text_muted));
+                    if action_pill_button(ui, "Sutil", false, p).clicked() {
                         self.config.crt_curvature = 0.02;
                         self.config.crt_scanline = 0.20;
+                        self.config.crt_vignette = 0.08;
+                        self.config.crt_brightness = 1.05;
                     }
-                    if action_pill_button(ui, "TV Clásica", false).clicked() {
+                    if action_pill_button(ui, "TV Clásica", false, p).clicked() {
                         self.config.crt_curvature = 0.04;
                         self.config.crt_scanline = 0.35;
+                        self.config.crt_vignette = 0.14;
+                        self.config.crt_brightness = 1.08;
                     }
-                    if action_pill_button(ui, "Arcade", false).clicked() {
+                    if action_pill_button(ui, "Arcade", false, p).clicked() {
                         self.config.crt_curvature = 0.07;
                         self.config.crt_scanline = 0.55;
+                        self.config.crt_vignette = 0.24;
+                        self.config.crt_brightness = 1.12;
+                    }
+                    if action_pill_button(ui, "Streaming Limpio", false, p).clicked() {
+                        self.config.crt_enabled = false;
+                        self.config.gb_enabled = false;
+                        self.config.fps_mode = FpsMode::Fps60;
                     }
                 });
             }
@@ -846,85 +1483,331 @@ impl LauncherApp {
 
         ui.add_space(10.0);
 
-        Self::card_frame().show(ui, |ui| {
+        Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "PALETA RETRO PORTÁTIL", ACCENT_GREEN);
+            section_kicker(ui, "PALETA RETRO Y MODS EN GAME/MODS/", p.accent_green);
             ui.add_space(4.0);
             animated_toggle(
                 ui,
                 &mut self.config.gb_enabled,
                 "Filtro Game Boy Clásico (DMG Monocromo)",
-                Some("Convierte la imagen a los 4 tonos verde oliva de la portátil original"),
+                Some("Convierte la paleta de salida a los 4 tonos verde oliva clásicos"),
+                p,
             );
-        });
 
-        ui.add_space(12.0);
-        if action_pill_button(ui, "Guardar y aplicar shaders", true).clicked() {
-            let _ = self.config.save();
-            match crate::mods_manager::ModsManager::sync_with_config(&self.config) {
-                Ok(_) => {
-                    self.status_message = Some(("Shaders sincronizados en game/mods/.".to_string(), false));
+            ui.add_space(8.0);
+            if !self.custom_mods.is_empty() {
+                ui.label(RichText::new("Mods adicionales detectados:").size(12.0).color(p.text_secondary).strong());
+                ui.add_space(4.0);
+                for mut m in self.custom_mods.clone() {
+                    if animated_toggle(ui, &mut m.enabled, &m.display_name, Some(&m.folder_name), p) {
+                        let _ = ModsManager::set_custom_mod_enabled(&m.mod_ini_path, m.enabled);
+                        self.custom_mods = ModsManager::scan_custom_mods(&self.config.game_path);
+                    }
                 }
-                Err(e) => {
-                    self.status_message = Some((format!("Error aplicando shaders: {}", e), true));
-                }
+                ui.add_space(6.0);
             }
-        }
+
+            ui.horizontal(|ui| {
+                if action_pill_button(ui, "Guardar y aplicar shaders", true, p).clicked() {
+                    let _ = self.config.save();
+                    match ModsManager::sync_with_config(&self.config) {
+                        Ok(_) => self.notify("Shaders y mods sincronizados en game/mods/.", false),
+                        Err(e) => self.notify(format!("Error aplicando shaders: {}", e), true),
+                    }
+                }
+                if action_pill_button(ui, "Importar mod .ZIP", false, p).clicked() {
+                    if let Some(zip) = rfd::FileDialog::new().add_filter("Mod Pack ZIP", &["zip"]).pick_file() {
+                        match GameImporter::extract_mod_zip(&zip, &self.config.game_path) {
+                            Ok(n) => {
+                                self.custom_mods = ModsManager::scan_custom_mods(&self.config.game_path);
+                                self.notify(format!("Pack de mod instalado ({} archivos).", n), false);
+                            }
+                            Err(e) => self.notify(format!("Error instalando mod: {}", e), true),
+                        }
+                    }
+                }
+                if action_pill_button(ui, "Abrir game/mods/", false, p).clicked() {
+                    let dir = ModsManager::mods_root(&self.config.game_path);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                }
+            });
+        });
     }
 
-    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        Self::card_frame().show(ui, |ui| {
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &ThemePalette) {
+        Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "RUTAS Y COMPORTAMIENTO DEL MOTOR", ACCENT_GOLD);
-            ui.add_space(10.0);
+            section_kicker(ui, "APARIENCIA Y TEMA", p.accent_primary);
+            ui.add_space(6.0);
 
-            ui.label(RichText::new("Carpeta de datos del juego").size(12.0).color(TEXT_SECONDARY));
+            ui.horizontal_wrapped(|ui| {
+                for preset in ThemePreset::ALL {
+                    if action_pill_button(ui, preset.label(), self.config.theme == preset, p).clicked() {
+                        self.config.theme = preset;
+                        let new_pal = ThemePalette::from_preset(preset);
+                        Self::apply_theme(ctx, &new_pal);
+                        let _ = self.config.save();
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "RUTAS Y MOTOR OPENGMK", p.accent_secondary);
+            ui.add_space(8.0);
+
+            ui.label(RichText::new("Carpeta de datos del juego").size(12.0).color(p.text_secondary));
             ui.horizontal(|ui| {
                 let mut str_val = self.config.game_path.to_string_lossy().to_string();
-                let edit = egui::TextEdit::singleline(&mut str_val).desired_width(ui.available_width() - 105.0);
+                let edit = egui::TextEdit::singleline(&mut str_val).desired_width(ui.available_width() - 108.0);
                 if ui.add(edit).changed() {
                     self.config.game_path = PathBuf::from(str_val);
                 }
-                if action_pill_button(ui, "Examinar...", false).clicked() {
+                if action_pill_button(ui, "Examinar...", false, p).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         self.config.game_path = dir;
-                        self.refresh_saves();
+                        self.refresh_all();
                     }
                 }
             });
 
-            ui.add_space(10.0);
-            ui.label(RichText::new("Ejecutable OpenGMK (gm8emulator.exe)").size(12.0).color(TEXT_SECONDARY));
+            ui.add_space(8.0);
+            ui.label(RichText::new("Ejecutable OpenGMK (gm8emulator.exe)").size(12.0).color(p.text_secondary));
             ui.horizontal(|ui| {
                 let mut str_val = self.config.runner_path.to_string_lossy().to_string();
-                let edit = egui::TextEdit::singleline(&mut str_val).desired_width(ui.available_width() - 105.0);
+                let edit = egui::TextEdit::singleline(&mut str_val).desired_width(ui.available_width() - 108.0);
                 if ui.add(edit).changed() {
                     self.config.runner_path = PathBuf::from(str_val);
                 }
-                if action_pill_button(ui, "Examinar...", false).clicked() {
+                if action_pill_button(ui, "Examinar...", false, p).clicked() {
                     if let Some(file) = rfd::FileDialog::new().add_filter("Ejecutable", &["exe"]).pick_file() {
                         self.config.runner_path = file;
                     }
                 }
             });
 
-            ui.add_space(12.0);
-            animated_toggle(
-                ui,
-                &mut self.config.strict_data_check,
-                "Verificación estricta de integridad (-s)",
-                Some("Valida todos los recursos antes de arrancar en lugar de usar arranque rápido"),
-            );
-
-            ui.add_space(14.0);
-            if action_pill_button(ui, "Guardar configuración", true).clicked() {
-                if let Err(e) = self.config.save() {
-                    self.status_message = Some((format!("Error guardando configuración: {}", e), true));
-                } else {
-                    self.refresh_saves();
-                    self.status_message = Some(("Configuración guardada correctamente.".to_string(), false));
+            ui.add_space(8.0);
+            ui.label(RichText::new("Carpeta de copias de seguridad (/backups)").size(12.0).color(p.text_secondary));
+            ui.horizontal(|ui| {
+                let mut str_val = self.config.backups_dir.to_string_lossy().to_string();
+                let edit = egui::TextEdit::singleline(&mut str_val).desired_width(ui.available_width() - 108.0);
+                if ui.add(edit).changed() {
+                    self.config.backups_dir = PathBuf::from(str_val);
                 }
-            }
+                if action_pill_button(ui, "Examinar...", false, p).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.config.backups_dir = dir;
+                        self.refresh_all();
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Prioridad en Windows:").size(12.0).color(p.text_secondary));
+                if action_pill_button(ui, "Normal", self.config.process_priority == ProcessPriority::Normal, p).clicked() {
+                    self.config.process_priority = ProcessPriority::Normal;
+                }
+                if action_pill_button(ui, "Alta (Above Normal)", self.config.process_priority == ProcessPriority::AboveNormal, p).clicked() {
+                    self.config.process_priority = ProcessPriority::AboveNormal;
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Retención máxima de backups por ranura:").size(12.0).color(p.text_secondary));
+                ui.add(egui::Slider::new(&mut self.config.backup_retention_limit, 5..=50));
+            });
+
+            ui.add_space(6.0);
+            animated_toggle(ui, &mut self.config.strict_data_check, "Verificación estricta de integridad (-s)", None, p);
+            animated_toggle(ui, &mut self.config.show_console, "Mostrar consola técnica de OpenGMK (debug)", None, p);
+            animated_toggle(ui, &mut self.config.remember_window, "Recordar tamaño y última pestaña", None, p);
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("Flags adicionales para OpenGMK (opcional)").size(12.0).color(p.text_secondary));
+            ui.add(egui::TextEdit::singleline(&mut self.config.extra_args).desired_width(ui.available_width()).hint_text("Ej. -S -v"));
+
+            ui.add_space(8.0);
+            let cmd_preview = EngineSupervisor::build_command_preview(&self.config);
+            ui.label(RichText::new(format!("Comando: {}", cmd_preview)).size(10.5).monospace().color(p.text_muted));
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if action_pill_button(ui, "Guardar configuración", true, p).clicked() {
+                    match self.config.save() {
+                        Ok(()) => {
+                            self.refresh_all();
+                            self.notify("Configuración guardada.", false);
+                        }
+                        Err(e) => self.notify(format!("Error guardando: {}", e), true),
+                    }
+                }
+                if action_pill_button(ui, "Acceso directo Escritorio", false, p).clicked() {
+                    self.create_desktop_shortcut();
+                }
+                if action_pill_button(ui, "Restablecer valores", false, p).clicked() {
+                    self.pending_confirm = Some(PendingConfirm::ResetSettings);
+                }
+            });
         });
+    }
+
+    fn render_confirm_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let Some(action) = self.pending_confirm.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let (title, body) = match &action {
+            PendingConfirm::RestoreBackup { backup_name, target_slot, .. } => (
+                "Confirmar restauración",
+                format!(
+                    "Se restaurará '{}' sobre Ranura #{}.\nAntes se guardará automáticamente un snapshot de seguridad de tu partida actual.",
+                    backup_name, target_slot
+                ),
+            ),
+            PendingConfirm::TrashSave { slot, .. } => (
+                "Mover partida a papelera",
+                format!("La Ranura #{} se moverá a /backups/trash/ para poder recuperarla después.", slot),
+            ),
+            PendingConfirm::ResetSettings => (
+                "Restablecer ajustes",
+                "Se restaurarán la configuración visual, FPS y rutas recomendadas por defecto.".to_string(),
+            ),
+        };
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(Self::card_frame(p))
+            .show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                ui.label(RichText::new(body).size(12.5).color(p.text_secondary));
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if action_pill_button(ui, "Confirmar", true, p).clicked() {
+                        keep_open = false;
+                        match &action {
+                            PendingConfirm::RestoreBackup { backup_path, target_slot, .. } => {
+                                match SaveManager::restore_backup(
+                                    backup_path,
+                                    &self.config.game_path,
+                                    *target_slot,
+                                    &self.config.backups_dir,
+                                ) {
+                                    Ok(_) => {
+                                        self.refresh_all();
+                                        append_audit_log(&self.config.backups_dir, &format!("Restaurado backup en Ranura #{}", target_slot));
+                                        self.notify(format!("Partida restaurada en Ranura #{}.", target_slot), false);
+                                    }
+                                    Err(e) => self.notify(format!("Error restaurando: {}", e), true),
+                                }
+                            }
+                            PendingConfirm::TrashSave { save_path, slot } => {
+                                match SaveManager::move_save_to_trash(save_path, &self.config.backups_dir) {
+                                    Ok(_) => {
+                                        self.refresh_all();
+                                        append_audit_log(&self.config.backups_dir, &format!("Movida Ranura #{} a papelera", slot));
+                                        self.notify(format!("Ranura #{} movida a /backups/trash/.", slot), false);
+                                    }
+                                    Err(e) => self.notify(format!("Error moviendo a papelera: {}", e), true),
+                                }
+                            }
+                            PendingConfirm::ResetSettings => {
+                                self.config = LauncherConfig::default();
+                                let new_pal = ThemePalette::from_preset(self.config.theme);
+                                Self::apply_theme(ctx, &new_pal);
+                                let _ = self.config.save();
+                                self.refresh_all();
+                                self.notify("Ajustes restablecidos.", false);
+                            }
+                        }
+                    }
+                    if action_pill_button(ui, "Cancelar", false, p).clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if keep_open {
+            self.pending_confirm = Some(action);
+        }
+    }
+
+    fn render_type_chart_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let mut open = true;
+        egui::Window::new("Tabla de Efectividades Pokémon (Offline)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(Self::card_frame(p))
+            .show(ctx, |ui| {
+                ui.set_min_width(470.0);
+                let mult = dual_effectiveness(self.atk_type_idx, self.def1_type_idx, self.def2_type_idx);
+                let (mult_txt, mult_col) = if mult >= 3.9 {
+                    ("4×  Súper eficaz doble", p.accent_green)
+                } else if mult >= 1.9 {
+                    ("2×  Súper eficaz", p.accent_green)
+                } else if mult == 0.0 {
+                    ("0×  Inmune (Sin efecto)", p.text_muted)
+                } else if mult <= 0.3 {
+                    ("1/4×  Muy resistente", p.accent_red)
+                } else if mult < 0.9 {
+                    ("1/2×  Poco eficaz", p.accent_red)
+                } else {
+                    ("1×  Daño neutro", p.text_primary)
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Resultado:").size(13.0).color(p.text_secondary));
+                    ui.label(RichText::new(mult_txt).size(15.0).color(mult_col).strong());
+                });
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("Tipo Atacante:").size(11.5).color(p.text_muted));
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, (name, _)) in TYPES.iter().enumerate() {
+                        if action_pill_button(ui, name, self.atk_type_idx == idx, p).clicked() {
+                            self.atk_type_idx = idx;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("Tipo Defensor 1:").size(11.5).color(p.text_muted));
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, (name, _)) in TYPES.iter().enumerate() {
+                        if action_pill_button(ui, name, self.def1_type_idx == idx, p).clicked() {
+                            self.def1_type_idx = idx;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Tipo Defensor 2 (opcional):").size(11.5).color(p.text_muted));
+                    if action_pill_button(ui, "Ninguno", self.def2_type_idx.is_none(), p).clicked() {
+                        self.def2_type_idx = None;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, (name, _)) in TYPES.iter().enumerate() {
+                        if action_pill_button(ui, name, self.def2_type_idx == Some(idx), p).clicked() {
+                            self.def2_type_idx = Some(idx);
+                        }
+                    }
+                });
+            });
+
+        if !open {
+            self.show_type_chart = false;
+        }
     }
 }

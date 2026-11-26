@@ -1,4 +1,4 @@
-use crate::config::LauncherConfig;
+use crate::config::{LauncherConfig, ProcessPriority};
 use crate::importer::GameImporter;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -55,6 +55,38 @@ impl EngineSupervisor {
         self.last_log.as_deref()
     }
 
+    pub fn active_pid(&self) -> Option<u32> {
+        if let RunnerStatus::Running { pid, .. } = self.status {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    /// Termina a la fuerza el proceso de OpenGMK en caso de bloqueo
+    pub fn terminate_running(&mut self) -> Result<(), String> {
+        let Some(pid) = self.active_pid() else {
+            return Err("No hay ningún proceso OpenGMK en ejecución.".to_string());
+        };
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let status = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Error ejecutando taskkill: {}", e))?;
+            if !status.success() {
+                return Err(format!("No se pudo finalizar el proceso PID {}", pid));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+        }
+        Ok(())
+    }
+
     /// Actualiza el estado leyendo los eventos del canal asíncrono y los devuelve
     pub fn poll_events(&mut self) -> Vec<RunnerEvent> {
         let mut events = Vec::new();
@@ -105,11 +137,7 @@ impl EngineSupervisor {
         None
     }
 
-    /// Lanza el motor de forma desacoplada con supervisión activa
-    pub fn launch(&mut self, config: &LauncherConfig) -> Result<(), String> {
-        let runner_exe = Self::resolve_runner_path(&config.runner_path)
-            .ok_or_else(|| format!("No se encontró el runner OpenGMK (gm8emulator.exe) en: {:?}", config.runner_path))?;
-
+    fn build_command(runner_exe: &Path, config: &LauncherConfig) -> Command {
         let game_file = if config.game_path.is_file() {
             config.game_path.clone()
         } else {
@@ -117,12 +145,21 @@ impl EngineSupervisor {
             detected_exe.unwrap_or_else(|| config.game_path.clone())
         };
 
-        let mut cmd = Command::new(&runner_exe);
+        let mut cmd = Command::new(runner_exe);
         #[cfg(windows)]
         {
-            // CREATE_NO_WINDOW: Evita que aparezca la ventana negra de consola CMD
             const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x00008000;
+            let mut flags = 0u32;
+            if !config.show_console {
+                flags |= CREATE_NO_WINDOW;
+            }
+            if config.process_priority == ProcessPriority::AboveNormal {
+                flags |= ABOVE_NORMAL_PRIORITY_CLASS;
+            }
+            if flags != 0 {
+                cmd.creation_flags(flags);
+            }
         }
         cmd.arg(&game_file);
 
@@ -138,9 +175,66 @@ impl EngineSupervisor {
             cmd.arg("-s");
         }
 
-        // Redirigir stdout y stderr para no bloquear la consola y permitir diagnóstico en caso de crash
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        for extra in config.extra_args.split_whitespace() {
+            if !extra.is_empty() {
+                cmd.arg(extra);
+            }
+        }
+
+        cmd
+    }
+
+    /// Genera vista previa legible de la línea de comandos que se enviará a OpenGMK
+    pub fn build_command_preview(config: &LauncherConfig) -> String {
+        let runner = Self::resolve_runner_path(&config.runner_path)
+            .unwrap_or_else(|| config.runner_path.clone());
+        let game_file = if config.game_path.is_file() {
+            config.game_path.clone()
+        } else {
+            let (_, detected_exe) = GameImporter::check_game_folder(&config.game_path);
+            detected_exe.unwrap_or_else(|| config.game_path.clone())
+        };
+
+        let mut parts = vec![
+            format!("\"{}\"", runner.display()),
+            format!("\"{}\"", game_file.display()),
+        ];
+        if let Some(m) = config.fps_mode.to_arg() {
+            parts.push(format!("-R {}", m));
+        }
+        if config.show_fps {
+            parts.push("-F".to_string());
+        }
+        if config.strict_data_check {
+            parts.push("-s".to_string());
+        }
+        if !config.extra_args.trim().is_empty() {
+            parts.push(config.extra_args.trim().to_string());
+        }
+        parts.join(" ")
+    }
+
+    /// Lanza el motor directamente en modo bloqueante (para CLI `--play`)
+    pub fn launch_direct_blocking(config: &LauncherConfig) -> Result<i32, String> {
+        let runner_exe = Self::resolve_runner_path(&config.runner_path)
+            .ok_or_else(|| format!("No se encontró el runner OpenGMK en: {:?}", config.runner_path))?;
+        let mut cmd = Self::build_command(&runner_exe, config);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("Error ejecutando OpenGMK: {}", e))?;
+        Ok(status.code().unwrap_or(0))
+    }
+
+    /// Lanza el motor de forma desacoplada con supervisión activa
+    pub fn launch(&mut self, config: &LauncherConfig) -> Result<(), String> {
+        let runner_exe = Self::resolve_runner_path(&config.runner_path)
+            .ok_or_else(|| format!("No se encontró el runner OpenGMK (gm8emulator.exe) en: {:?}", config.runner_path))?;
+
+        let mut cmd = Self::build_command(&runner_exe, config);
+        if !config.show_console {
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
+        }
 
         let (tx, rx): (Sender<RunnerEvent>, Receiver<RunnerEvent>) = channel();
         self.event_rx = Some(rx);
@@ -172,7 +266,7 @@ impl EngineSupervisor {
                         let log_sample = if !stderr_str.trim().is_empty() {
                             stderr_str.to_string()
                         } else {
-                            stdout_str.chars().take(1000).collect()
+                            stdout_str.chars().take(1200).collect()
                         };
                         let _ = tx.send(RunnerEvent::Crashed(code, log_sample));
                     }

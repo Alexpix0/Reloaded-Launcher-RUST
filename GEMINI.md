@@ -2,17 +2,19 @@
 
 ## 1. Identidad y Stack Exacto
 - **Stack:** Rust 2021 (`stable-x86_64-pc-windows-gnu`, `rustc 1.100`, `eframe`/`egui 0.29` con `glow`, `w64devkit` GCC 13.2) nativo para Windows 10 y 11 (64 bits).
-- **Propósito:** Lanzador nativo v0.2.0, supervisor desacoplado (`CREATE_NO_WINDOW`), gestor de partidas atómicas, selector de pacing FPS, filtros retro (CRT / Game Boy DMG) e importador `.zip` de Pokémon Reloaded sobre OpenGMK (`gm8emulator.exe`).
+- **Propósito:** Lanzador nativo v0.3.0, supervisor desacoplado (`CREATE_NO_WINDOW`), gestor de partidas atómicas con restauración y retención, estadísticas de sesiones, selector de pacing FPS, filtros retro (CRT / Game Boy DMG), tabla de tipos offline e importador `.zip` asíncrono de Pokémon Reloaded sobre OpenGMK (`gm8emulator.exe`).
 
 ## 2. Mapa de Arquitectura
 - `src/`:
-  - `main.rs`: Entry point del launcher en Windows (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, ventana sin bordes `.with_decorations(false)`).
-  - `ui.rs`: Interfaz principal con sidebar fijo, Hero Banner GPU, Ficha de Entrenador, pacing FPS, pestañas de partidas/importador/shaders/ajustes y ocultación automática (`Visible(false)`) durante el juego.
-  - `ui_widgets.rs`: Componentes vectoriales GPU y animaciones al hover (`draw_poke_emblem`, `window_control_button`, `sidebar_nav_item`, `animated_toggle`, `animated_play_button`, `draw_shader_preview`).
-  - `runner.rs`: Supervisor en segundo plano del motor OpenGMK (`bin/gm8emulator.exe`) sin consola CMD (`0x08000000`).
-  - `saves.rs`: Detección de `.sav` y copias de seguridad atómicas SHA-256 en `/backups`.
-  - `importer.rs` & `cache.rs`: Extracción segura de archivos `.zip` hacia `/game` y caché CRC32 para arranque instantáneo.
-  - `mods_manager.rs` & `config.rs`: Generación de `game/mods/` (`crt/mod.ini`, `gameboy/mod.ini`) y persistencia en `launcher_config.json`.
+  - `main.rs`: Entry point del launcher en Windows (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, ventana sin bordes `.with_decorations(false)` y modo directo `--play`).
+  - `ui.rs`: Interfaz principal con 5 temas visuales, sidebar fijo, Hero Banner GPU, atajos (`Ctrl+Enter`, `Ctrl+1..5`, `F5`), Drag & Drop (`.zip`/`.sav`/`.team`), modal de confirmación, Tabla de Tipos Pokémon y ocultación automática (`Visible(false)`).
+  - `ui_widgets.rs`: Componentes vectoriales GPU, `ThemePalette`, iconos vectoriales del sidebar, `draw_shader_preview_split` (Antes/Después interactivo) y animaciones al hover.
+  - `runner.rs`: Supervisor en segundo plano del motor OpenGMK (`bin/gm8emulator.exe`) con prioridad configurable, consola debug opcional, flags extra y terminación por PID.
+  - `saves.rs`: Detección de `.sav`, backups atómicos SHA-256, restauración con pre-restore snapshot, clonado, papelera segura (`/backups/trash/`), política de retención y exportación portátil `.zip`.
+  - `stats.rs`: Historial de sesiones, notas por ranura, backups protegidos (`pin`) y registro `launcher_audit.log`.
+  - `type_chart.rs`: Matriz offline de 18 tipos Pokémon para consultas rápidas.
+  - `importer.rs` & `cache.rs`: Extracción asíncrona con progreso de archivos `.zip`, packs de mods y verificación CRC32.
+  - `mods_manager.rs` & `config.rs`: Autodetección de mods en `game/mods/*/mod.ini`, parámetros completos CRT/DMG y persistencia atómica en `launcher_config.json`.
 - `crates/reloaded-cleanroom/`: Lógica cleanroom compartida (guardados atómicos, SHA-256 y utilidades).
 - `docs/`: Respaldo de reglas globales (`GEMINI.global.md`) y reglas del motor (`GEMINI.engine.md`).
 

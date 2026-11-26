@@ -6,18 +6,63 @@ mod importer;
 mod mods_manager;
 mod runner;
 mod saves;
+mod stats;
+mod type_chart;
 mod ui;
 mod ui_widgets;
 
+use config::LauncherConfig;
 use eframe::egui::Vec2;
+use runner::EngineSupervisor;
+use saves::SaveManager;
+use stats::{append_audit_log, LauncherStats};
+use std::time::Instant;
 use ui::LauncherApp;
 
+fn run_direct_play_mode() -> i32 {
+    let config = LauncherConfig::load();
+    let mut stats = LauncherStats::load();
+
+    if config.auto_backup_saves {
+        let _ = SaveManager::backup_all_active_saves(&config.game_path, &config.backups_dir);
+        let _ = SaveManager::prune_old_backups(
+            &config.backups_dir,
+            config.backup_retention_limit,
+            &stats.pinned_backups,
+        );
+    }
+    let _ = mods_manager::ModsManager::sync_with_config(&config);
+    append_audit_log(&config.backups_dir, "Inicio directo (--play)");
+
+    let started = Instant::now();
+    match EngineSupervisor::launch_direct_blocking(&config) {
+        Ok(code) => {
+            let secs = started.elapsed().as_secs();
+            stats.record_session(secs);
+            append_audit_log(&config.backups_dir, &format!("Salida directa code={} ({}s)", code, secs));
+            code
+        }
+        Err(_) => 1,
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|a| a == "--play") {
+        std::process::exit(run_direct_play_mode());
+    }
+
+    let config = LauncherConfig::load();
+    let initial_size = if config.remember_window {
+        Vec2::new(config.window_size[0].max(820.0), config.window_size[1].max(560.0))
+    } else {
+        Vec2::new(920.0, 620.0)
+    };
+
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_decorations(false)
-            .with_inner_size(Vec2::new(880.0, 580.0))
-            .with_min_inner_size(Vec2::new(800.0, 540.0))
+            .with_inner_size(initial_size)
+            .with_min_inner_size(Vec2::new(820.0, 560.0))
             .with_resizable(true)
             .with_title("Pokémon Reloaded Launcher (OpenGMK 64-bit)"),
         ..Default::default()
