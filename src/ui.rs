@@ -5,6 +5,7 @@ use crate::importer::{GameImporter, ImportProgress};
 use crate::lan_server::{self, DiscoveredLanRoom, LanServerHandle, LocalIpEntry, DEFAULT_LAN_PORT};
 use crate::mods_manager::{CustomModInfo, ModsManager};
 use crate::online_diag;
+use crate::online_sync::{self, OnlinePackSyncState, PublicWorldState};
 use crate::runner::{EngineSupervisor, RunnerEvent, RunnerStatus};
 use crate::saves::{BackupFileInfo, SaveFileInfo, SaveManager};
 use crate::stats::{append_audit_log, format_duration, LauncherStats};
@@ -127,6 +128,8 @@ pub struct LauncherApp {
     lan_port_input: String,
     local_ips: Vec<LocalIpEntry>,
     discovered_rooms: Vec<DiscoveredLanRoom>,
+    public_world_state: Arc<Mutex<PublicWorldState>>,
+    online_pack_state: Arc<Mutex<OnlinePackSyncState>>,
 }
 
 impl LauncherApp {
@@ -197,6 +200,8 @@ impl LauncherApp {
             lan_port_input: DEFAULT_LAN_PORT.to_string(),
             local_ips: Vec::new(),
             discovered_rooms: Vec::new(),
+            public_world_state: Arc::new(Mutex::new(PublicWorldState::Idle)),
+            online_pack_state: Arc::new(Mutex::new(OnlinePackSyncState::Idle)),
         }
     }
 
@@ -1974,7 +1979,25 @@ impl LauncherApp {
             });
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            let game_dir = if self.config.game_path.is_file() {
+                self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
+            } else {
+                self.config.game_path.clone()
+            };
+            let has_pack = game_dir.join("online.paquete").is_file();
+            let has_world = game_dir.join("data/text/mundo.txt").is_file();
+            ui.label(
+                RichText::new(format!(
+                    "Archivos Online en juego: online.paquete [{}] • mundo.txt [{}]",
+                    if has_pack { "OK" } else { "Falta" },
+                    if has_world { "OK" } else { "Falta" }
+                ))
+                .size(11.5)
+                .color(if has_pack { p.accent_green } else { p.text_muted }),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
                 if action_pill_button(ui, "Guardar configuración Online", false, p).clicked() {
                     self.config.online = self.config.online.normalized();
                     let _ = self.config.save();
@@ -1983,7 +2006,52 @@ impl LauncherApp {
                         Err(e) => self.notify(format!("No se pudo escribir reloaded-online.json: {}", e), true),
                     }
                 }
+                if action_pill_button(ui, "Sincronizar Pack Online (SHA-256)", false, p).clicked() {
+                    online_sync::sync_online_pack_to_game(
+                        self.config.game_path.clone(),
+                        Arc::clone(&self.online_pack_state),
+                    );
+                }
+                if action_pill_button(ui, "Ver jugadores online", false, p).clicked() {
+                    online_sync::check_public_world_status(Arc::clone(&self.public_world_state));
+                }
             });
+
+            if let Ok(st) = self.online_pack_state.lock() {
+                match &*st {
+                    OnlinePackSyncState::Idle => {}
+                    OnlinePackSyncState::Syncing(m) => {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                        ui.label(RichText::new(m).size(11.5).color(p.accent_secondary));
+                    }
+                    OnlinePackSyncState::Done(m) => {
+                        ui.label(RichText::new(m).size(11.5).color(p.accent_green).strong());
+                    }
+                    OnlinePackSyncState::Error(e) => {
+                        ui.label(RichText::new(e).size(11.5).color(p.accent_red));
+                    }
+                }
+            }
+            if let Ok(ws) = self.public_world_state.lock() {
+                match &*ws {
+                    PublicWorldState::Idle => {}
+                    PublicWorldState::Checking => {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                        ui.label(RichText::new("Consultando /api/estado...").size(11.5).color(p.accent_secondary));
+                    }
+                    PublicWorldState::Online { players, raw } => {
+                        ui.label(
+                            RichText::new(raw)
+                                .size(11.5)
+                                .color(if *players > 0 { p.accent_green } else { p.text_secondary })
+                                .strong(),
+                        );
+                    }
+                    PublicWorldState::Error(e) => {
+                        ui.label(RichText::new(e).size(11.5).color(p.text_muted));
+                    }
+                }
+            }
 
             if changed {
                 let _ = self.config.save();
@@ -2114,6 +2182,14 @@ impl LauncherApp {
 
                     if action_pill_button(ui, "Refrescar IPs", false, p).clicked() {
                         self.local_ips = lan_server::detect_local_ipv4s();
+                    }
+
+                    if action_pill_button(ui, "Abrir Firewall (7777/7778)", false, p).clicked() {
+                        let port = self.lan_port_input.trim().parse::<u16>().unwrap_or(DEFAULT_LAN_PORT);
+                        match online_sync::open_lan_firewall_ports(port, lan_server::LAN_DISCOVERY_PORT) {
+                            Ok(msg) => self.notify(msg, false),
+                            Err(e) => self.notify(e, true),
+                        }
                     }
                 });
 

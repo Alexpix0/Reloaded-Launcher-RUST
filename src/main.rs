@@ -8,6 +8,7 @@ mod importer;
 mod lan_server;
 mod mods_manager;
 mod online_diag;
+mod online_sync;
 mod runner;
 mod saves;
 mod stats;

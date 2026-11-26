@@ -2,14 +2,14 @@
 
 ## 1. Identidad y Stack Exacto
 - **Stack:** Rust 2021 (`stable-x86_64-pc-windows-gnu`, `rustc 1.100`, `eframe`/`egui 0.29` con `glow`, `w64devkit` GCC 13.2) nativo para Windows 10 y 11 (64 bits).
-- **Propósito:** Lanzador nativo v0.4.0, supervisor desacoplado (`CREATE_NO_WINDOW`), System Tray Win32 (`^`), gestor de partidas atómicas con restauración y retención, estadísticas de sesiones, detector/mapeador de mandos (`gilrs` + `controls.conf`), importador `.zip`/`.7z` asíncrono, auto-actualizador GitHub Releases y diagnóstico Clean-Room de Pokémon Reloaded sobre OpenGMK (`gm8emulator.exe`).
+- **Propósito:** Lanzador nativo v0.5.0, supervisor desacoplado (`CREATE_NO_WINDOW`), System Tray Win32 (`^`), gestor de partidas atómicas con restauración y retención, estadísticas de sesiones, detector/mapeador de mandos (`gilrs` + `controls.conf`), importador `.zip`/`.7z` asíncrono, auto-actualizador GitHub Releases, Mini-Servidor Relay LAN Wi-Fi/Hotspot (`lan_server.rs`) y sincronizador Online SHA-256 (`online_sync.rs`) sobre OpenGMK (`gm8emulator.exe`).
 
 ## 2. Mapa de Arquitectura
 - `src/`:
   - `main.rs` & `build.rs` & `app_icon.rs`: Entry point (`--play`), icono multi-resolución Poké-Core embebido por `windres` y cargado en `ViewportBuilder::with_icon`.
   - `win_icon.rs` & `win_tray.rs`: Extracción en tiempo de ejecución del icono del `.exe` original del juego (`WM_SETICON`) y bandeja del sistema Win32 (`Shell_NotifyIconW`).
-  - `ui.rs` & `ui_widgets.rs`: Interfaz principal con 5 temas visuales, sidebar fijo, Hero Banner GPU, atajos (`Ctrl+Enter`, `Ctrl+1..5`, `F5`), Drag & Drop (`.zip`/`.7z`/`.sav`/`.team`), modal de confirmación, Tabla de Tipos Pokémon y sub-pestañas de Ajustes (`General`, `Mando y Controles`, `Red Clean-Room`, `Actualizaciones`).
-  - `controls.rs` & `online_diag.rs` & `updater.rs`: Detector de mandos `gilrs` + `controls.conf`, diagnóstico offline/loopback `reloaded-cleanroom` y actualizador vía GitHub Releases.
+  - `ui.rs` & `ui_widgets.rs`: Interfaz principal con 5 temas visuales, sidebar fijo, Hero Banner GPU, atajos (`Ctrl+Enter`, `Ctrl+1..5`, `F5`), Drag & Drop (`.zip`/`.7z`/`.sav`/`.team`), modal de confirmación, Tabla de Tipos Pokémon y sub-pestañas de Ajustes (`General`, `Mando y Controles`, `Online y LAN`, `Actualizaciones`).
+  - `controls.rs` & `lan_server.rs` & `online_sync.rs` & `online_diag.rs` & `updater.rs`: Detector de mandos `gilrs` + `controls.conf`, servidor Relay LAN TCP/UDP discovery, sync `/api/estado` & pack SHA-256, diagnóstico offline `reloaded-cleanroom` y actualizador vía GitHub Releases.
   - `runner.rs`: Supervisor en segundo plano del motor OpenGMK (`bin/gm8emulator.exe`) con prioridad configurable, consola debug opcional, flags extra y terminación por PID.
   - `saves.rs`: Detección de `.sav`, backups atómicos SHA-256, restauración con pre-restore snapshot, clonado, papelera segura (`/backups/trash/`), política de retención y exportación portátil `.zip`.
   - `stats.rs`: Historial de sesiones, notas por ranura, backups protegidos (`pin`) y registro `launcher_audit.log`.

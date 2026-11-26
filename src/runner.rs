@@ -181,6 +181,10 @@ impl EngineSupervisor {
             if paquete.is_file() {
                 cmd.env("RELOADED_PAQUETE", &paquete);
             }
+            let sf2 = game_dir.join("musica.sf2");
+            if sf2.is_file() {
+                cmd.env("OPENGMK_SOUNDFONT", &sf2);
+            }
         } else {
             let _ = config.online.write_to_game_dir(&config.game_path);
         }
