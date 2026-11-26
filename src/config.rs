@@ -101,6 +101,10 @@ fn default_online_room() -> String {
     "mundo".to_string()
 }
 
+fn default_zibelan_mode() -> String {
+    "world".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnlineEngineConfig {
     #[serde(default)]
@@ -109,6 +113,8 @@ pub struct OnlineEngineConfig {
     pub protocol: String,
     #[serde(default = "default_online_protocol")]
     pub mode: String,
+    #[serde(default = "default_zibelan_mode")]
+    pub zibelan_mode: String,
     #[serde(default = "default_online_server")]
     pub server: String,
     #[serde(default = "default_online_name")]
@@ -124,7 +130,8 @@ impl Default for OnlineEngineConfig {
         Self {
             enabled: false,
             protocol: default_online_protocol(),
-            mode: default_online_protocol(),
+            mode: "zibelan".to_string(),
+            zibelan_mode: default_zibelan_mode(),
             server: default_online_server(),
             name: default_online_name(),
             room: default_online_room(),
@@ -163,8 +170,10 @@ impl OnlineEngineConfig {
         };
         Self {
             enabled: self.enabled,
-            protocol: proto.clone(),
-            mode: proto,
+            protocol: proto,
+            // OpenGMK usa `mode: "zibelan"` + `zibelan_mode: "world"` para conectar por TCP tanto a LAN como a servidor público
+            mode: "zibelan".to_string(),
+            zibelan_mode: "world".to_string(),
             server,
             name,
             room,

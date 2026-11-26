@@ -135,8 +135,10 @@ pub enum WindowControlKind {
 pub enum SidebarIcon {
     Play,
     Saves,
+    Online,
     Import,
     Shaders,
+    Controls,
     Settings,
 }
 
@@ -287,6 +289,19 @@ fn draw_sidebar_icon(painter: &egui::Painter, center: Pos2, kind: SidebarIcon, c
                 0.5,
                 color,
             );
+        }
+        SidebarIcon::Online => {
+            painter.circle_stroke(center, 5.2, stroke);
+            painter.line_segment([Pos2::new(center.x - 5.0, center.y), Pos2::new(center.x + 5.0, center.y)], stroke);
+            painter.line_segment([Pos2::new(center.x, center.y - 5.0), Pos2::new(center.x, center.y + 5.0)], stroke);
+        }
+        SidebarIcon::Controls => {
+            let r = Rect::from_center_size(center, Vec2::new(12.5, 8.0));
+            painter.rect_stroke(r, 3.0, stroke);
+            painter.line_segment([Pos2::new(center.x - 4.0, center.y), Pos2::new(center.x - 1.5, center.y)], stroke);
+            painter.line_segment([Pos2::new(center.x - 2.75, center.y - 1.25), Pos2::new(center.x - 2.75, center.y + 1.25)], stroke);
+            painter.circle_filled(Pos2::new(center.x + 3.0, center.y - 1.0), 1.0, color);
+            painter.circle_filled(Pos2::new(center.x + 1.5, center.y + 1.2), 1.0, color);
         }
         SidebarIcon::Import => {
             let r = Rect::from_center_size(Pos2::new(center.x, center.y + 2.0), Vec2::new(11.0, 6.5));

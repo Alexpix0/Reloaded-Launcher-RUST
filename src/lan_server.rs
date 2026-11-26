@@ -266,7 +266,7 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
                 let rest = parts.next().unwrap_or("");
 
                 match cmd {
-                    "WVER" | "WBUILD" => {}
+                    "WVER" | "WBUILD" | "WTID" | "WTSPR" => {}
                     "HELLO" => {
                         let _ = register_peer(&shared, id, "Jugador", "mundo", &write_stream);
                         registered = true;
@@ -635,7 +635,7 @@ mod tests {
         c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut r1 = BufReader::new(c1.try_clone().unwrap());
 
-        c1.write_all(b"WVER 8\nWBUILD 20261109\nWJOIN mundo Alex\n").unwrap();
+        c1.write_all(b"WJOIN mundo Alex\nWTID 12345\nWTSPR 2\nWVER 8\nWBUILD 20261109\n").unwrap();
         let mut ack1 = String::new();
         r1.read_line(&mut ack1).unwrap();
         assert_eq!(ack1.trim(), "WOK 1");

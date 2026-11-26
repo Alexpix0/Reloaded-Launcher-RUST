@@ -28,8 +28,10 @@ use std::time::{Instant, SystemTime};
 pub enum Tab {
     Play,
     Saves,
+    Online,
     Files,
     Shaders,
+    Controls,
     Settings,
 }
 
@@ -37,9 +39,11 @@ impl Tab {
     fn from_u8(v: u8) -> Self {
         match v {
             1 => Tab::Saves,
-            2 => Tab::Files,
-            3 => Tab::Shaders,
-            4 => Tab::Settings,
+            2 => Tab::Online,
+            3 => Tab::Files,
+            4 => Tab::Shaders,
+            5 => Tab::Controls,
+            6 => Tab::Settings,
             _ => Tab::Play,
         }
     }
@@ -48,9 +52,11 @@ impl Tab {
         match self {
             Tab::Play => 0,
             Tab::Saves => 1,
-            Tab::Files => 2,
-            Tab::Shaders => 3,
-            Tab::Settings => 4,
+            Tab::Online => 2,
+            Tab::Files => 3,
+            Tab::Shaders => 4,
+            Tab::Controls => 5,
+            Tab::Settings => 6,
         }
     }
 }
@@ -64,8 +70,6 @@ enum SavesSubTab {
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum SettingsSubTab {
     EngineAndTheme,
-    GamepadAndControls,
-    OnlineCleanroom,
     Updates,
 }
 
@@ -211,7 +215,7 @@ impl LauncherApp {
         visuals.panel_fill = p.bg_window;
         visuals.window_fill = p.bg_card;
         visuals.faint_bg_color = p.bg_control;
-        visuals.extreme_bg_color = p.bg_titlebar;
+        visuals.extreme_bg_color = p.bg_control;
 
         visuals.widgets.noninteractive.bg_fill = p.bg_card;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
@@ -378,8 +382,13 @@ impl LauncherApp {
                 }
             } else if ext == "team" {
                 self.inspect_team_file(&path);
+            } else if ext == "paquete" || ext == "sf2" || ext == "txt" {
+                match online_sync::import_local_online_file(&path, &self.config.game_path) {
+                    Ok(msg) => self.notify(msg, false),
+                    Err(e) => self.notify(e, true),
+                }
             } else {
-                self.notify("Formato no soportado al arrastrar (usa .zip, .7z, .sav o .team).", true);
+                self.notify("Formato no soportado al arrastrar (.zip, .7z, .sav, .team, .paquete, .sf2).", true);
             }
         }
     }
@@ -561,8 +570,8 @@ impl eframe::App for LauncherApp {
             }
         }
 
-        // 2b. Sondeo en vivo de mando cuando estamos en Mando y Controles (carga perezosa)
-        if self.current_tab == Tab::Settings && self.settings_subtab == SettingsSubTab::GamepadAndControls {
+        // 2b. Sondeo en vivo de mando cuando estamos en Controles (carga perezosa)
+        if self.current_tab == Tab::Controls {
             self.gamepad_monitor
                 .get_or_insert_with(GamepadMonitor::new)
                 .poll_live();
@@ -617,10 +626,20 @@ impl eframe::App for LauncherApp {
                 } else if i.key_pressed(Key::Num2) {
                     self.switch_tab(Tab::Saves);
                 } else if i.key_pressed(Key::Num3) {
-                    self.switch_tab(Tab::Files);
+                    if self.local_ips.is_empty() {
+                        self.local_ips = lan_server::detect_local_ipv4s();
+                    }
+                    self.switch_tab(Tab::Online);
                 } else if i.key_pressed(Key::Num4) {
-                    self.switch_tab(Tab::Shaders);
+                    self.switch_tab(Tab::Files);
                 } else if i.key_pressed(Key::Num5) {
+                    self.switch_tab(Tab::Shaders);
+                } else if i.key_pressed(Key::Num6) {
+                    self.gamepad_monitor
+                        .get_or_insert_with(GamepadMonitor::new)
+                        .refresh_pads();
+                    self.switch_tab(Tab::Controls);
+                } else if i.key_pressed(Key::Num7) {
                     self.switch_tab(Tab::Settings);
                 } else if i.key_pressed(Key::Enter) && !is_running && game_ok && runner_found {
                     self.launch_game();
@@ -731,7 +750,14 @@ impl eframe::App for LauncherApp {
                     self.switch_tab(Tab::Saves);
                 }
                 ui.add_space(4.0);
-                if sidebar_nav_item(ui, self.current_tab == Tab::Files, SidebarIcon::Import, "Importador", "ZIP y caché CRC32", &palette).clicked() {
+                if sidebar_nav_item(ui, self.current_tab == Tab::Online, SidebarIcon::Online, "Online & LAN", "Wi-Fi, Hotspot y Zibelan", &palette).clicked() {
+                    if self.local_ips.is_empty() {
+                        self.local_ips = lan_server::detect_local_ipv4s();
+                    }
+                    self.switch_tab(Tab::Online);
+                }
+                ui.add_space(4.0);
+                if sidebar_nav_item(ui, self.current_tab == Tab::Files, SidebarIcon::Import, "Importador", "ZIP, .7z y pack online", &palette).clicked() {
                     self.switch_tab(Tab::Files);
                 }
                 ui.add_space(4.0);
@@ -739,7 +765,14 @@ impl eframe::App for LauncherApp {
                     self.switch_tab(Tab::Shaders);
                 }
                 ui.add_space(4.0);
-                if sidebar_nav_item(ui, self.current_tab == Tab::Settings, SidebarIcon::Settings, "Ajustes", "Temas y motor", &palette).clicked() {
+                if sidebar_nav_item(ui, self.current_tab == Tab::Controls, SidebarIcon::Controls, "Controles", "Mando vivo y teclas", &palette).clicked() {
+                    self.gamepad_monitor
+                        .get_or_insert_with(GamepadMonitor::new)
+                        .refresh_pads();
+                    self.switch_tab(Tab::Controls);
+                }
+                ui.add_space(4.0);
+                if sidebar_nav_item(ui, self.current_tab == Tab::Settings, SidebarIcon::Settings, "Ajustes", "Motor, temas y updates", &palette).clicked() {
                     self.switch_tab(Tab::Settings);
                 }
 
@@ -806,8 +839,10 @@ impl eframe::App for LauncherApp {
                     match self.current_tab {
                         Tab::Play => self.render_play_tab(ui, runner_found, &palette),
                         Tab::Saves => self.render_saves_tab(ui, &palette),
+                        Tab::Online => self.render_settings_online(ui, &palette),
                         Tab::Files => self.render_files_tab(ui, &palette),
                         Tab::Shaders => self.render_shaders_tab(ui, &palette),
+                        Tab::Controls => self.render_settings_gamepad(ui, &palette),
                         Tab::Settings => self.render_settings_tab(ui, ctx, &palette),
                     }
                 });
@@ -1062,6 +1097,16 @@ impl LauncherApp {
                     "Sin sesiones registradas aún".to_string()
                 };
                 ui.label(RichText::new(play_summary).size(11.0).color(p.text_muted));
+
+                let net_summary = if let Some(srv) = &self.lan_server {
+                    let s = srv.snapshot();
+                    format!("Red: Sala LAN :{} activa ({} jug.)", s.port, s.player_names.len())
+                } else if self.config.online.enabled {
+                    format!("Red: {} ({})", self.config.online.protocol, self.config.online.server)
+                } else {
+                    "Red: Modo local offline".to_string()
+                };
+                ui.label(RichText::new(net_summary).size(11.0).color(if self.lan_server.is_some() { p.accent_green } else { p.text_muted }));
             });
 
             // Columna Derecha: Pacing y Perfiles Rápidos
@@ -1207,7 +1252,7 @@ impl LauncherApp {
                     self.backups = SaveManager::scan_backups(&self.config.backups_dir);
                     self.saves_subtab = SavesSubTab::BackupsHistory;
                 }
-                if action_pill_button(ui, "Respaldar todo", true, p).clicked() {
+                if action_pill_button(ui, "Respaldar todo", false, p).clicked() {
                     let res = SaveManager::backup_all_active_saves(&self.config.game_path, &self.config.backups_dir);
                     let ok = res.iter().filter(|r| r.is_ok()).count();
                     for s in &self.saves {
@@ -1756,18 +1801,6 @@ impl LauncherApp {
                 if action_pill_button(ui, "General y Motor", self.settings_subtab == SettingsSubTab::EngineAndTheme, p).clicked() {
                     self.settings_subtab = SettingsSubTab::EngineAndTheme;
                 }
-                if action_pill_button(ui, "Mando y Controles", self.settings_subtab == SettingsSubTab::GamepadAndControls, p).clicked() {
-                    self.gamepad_monitor
-                        .get_or_insert_with(GamepadMonitor::new)
-                        .refresh_pads();
-                    self.settings_subtab = SettingsSubTab::GamepadAndControls;
-                }
-                if action_pill_button(ui, "Online y LAN", self.settings_subtab == SettingsSubTab::OnlineCleanroom, p).clicked() {
-                    if self.local_ips.is_empty() {
-                        self.local_ips = lan_server::detect_local_ipv4s();
-                    }
-                    self.settings_subtab = SettingsSubTab::OnlineCleanroom;
-                }
                 if action_pill_button(ui, "Actualizaciones", self.settings_subtab == SettingsSubTab::Updates, p).clicked() {
                     self.settings_subtab = SettingsSubTab::Updates;
                 }
@@ -1777,8 +1810,6 @@ impl LauncherApp {
 
         match self.settings_subtab {
             SettingsSubTab::EngineAndTheme => self.render_settings_general(ui, ctx, p),
-            SettingsSubTab::GamepadAndControls => self.render_settings_gamepad(ui, p),
-            SettingsSubTab::OnlineCleanroom => self.render_settings_online(ui, p),
             SettingsSubTab::Updates => self.render_settings_updates(ui, p),
         }
     }
@@ -2379,6 +2410,11 @@ impl LauncherApp {
                     .size(13.5)
                     .color(p.text_primary)
                     .strong(),
+            );
+            ui.label(
+                RichText::new("Incluye: Online & LAN en sidebar, Controles en sidebar, modo Zibelan LAN compat, TextEdit oscuro y Drag & Drop .paquete/.sf2.")
+                    .size(11.5)
+                    .color(p.text_secondary),
             );
             ui.add_space(8.0);
 
