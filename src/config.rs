@@ -40,6 +40,9 @@ pub enum ThemePreset {
     PokeCrimson,
     HoennEmerald,
     GameBoyDmg,
+    JohtoGold,
+    SinnohAether,
+    KalosPrism,
     HighContrast,
 }
 
@@ -56,15 +59,21 @@ impl ThemePreset {
             ThemePreset::PokeCrimson => "Kanto Carmesí",
             ThemePreset::HoennEmerald => "Hoenn Esmeralda",
             ThemePreset::GameBoyDmg => "Game Boy DMG",
+            ThemePreset::JohtoGold => "Johto Oro",
+            ThemePreset::SinnohAether => "Sinnoh Éter",
+            ThemePreset::KalosPrism => "Kalos Prisma",
             ThemePreset::HighContrast => "Alto Contraste",
         }
     }
 
-    pub const ALL: [ThemePreset; 5] = [
+    pub const ALL: [ThemePreset; 8] = [
         ThemePreset::Obsidian,
         ThemePreset::PokeCrimson,
         ThemePreset::HoennEmerald,
         ThemePreset::GameBoyDmg,
+        ThemePreset::JohtoGold,
+        ThemePreset::SinnohAether,
+        ThemePreset::KalosPrism,
         ThemePreset::HighContrast,
     ];
 }

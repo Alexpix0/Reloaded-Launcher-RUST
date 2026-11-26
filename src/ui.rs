@@ -151,6 +151,7 @@ impl LauncherApp {
 
         let config = LauncherConfig::load();
         let palette = ThemePalette::from_preset(config.theme);
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
         Self::apply_theme(&cc.egui_ctx, &palette);
 
         let cache = AssetCache::load();
@@ -210,7 +211,10 @@ impl LauncherApp {
     }
 
     fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
+        ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+        ctx.set_theme(egui::Theme::Dark);
         let mut visuals = egui::Visuals::dark();
+        visuals.dark_mode = true;
         visuals.override_text_color = Some(p.text_primary);
         visuals.panel_fill = p.bg_window;
         visuals.window_fill = p.bg_card;
@@ -715,9 +719,10 @@ impl eframe::App for LauncherApp {
                 });
             });
 
-        // 8. Sidebar izquierdo
+        // 8. Sidebar izquierdo adaptativo
+        let sidebar_w = if ctx.screen_rect().width() < 880.0 { 186.0 } else { 210.0 };
         egui::SidePanel::left("left_sidebar")
-            .exact_width(210.0)
+            .exact_width(sidebar_w)
             .resizable(false)
             .frame(
                 egui::Frame::none()
@@ -1017,11 +1022,15 @@ impl LauncherApp {
         }
 
         let active_save = self.saves.iter().max_by_key(|s| s.last_modified).cloned();
-        ui.columns(2, |cols| {
+        let wide_play = ui.available_width() >= 640.0;
+        let col_count = if wide_play { 2 } else { 1 };
+        ui.columns(col_count, |cols| {
             // Columna Izquierda: Ficha de Entrenador y Tiempo
             Self::card_frame(p).show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
-                ui.set_height(198.0);
+                if wide_play {
+                    ui.set_min_height(198.0);
+                }
 
                 section_kicker(ui, "FICHA DE ENTRENADOR", p.accent_secondary);
                 ui.add_space(6.0);
@@ -1110,9 +1119,15 @@ impl LauncherApp {
             });
 
             // Columna Derecha: Pacing y Perfiles Rápidos
-            Self::card_frame(p).show(&mut cols[1], |ui| {
+            let right_idx = if wide_play { 1 } else { 0 };
+            if !wide_play {
+                cols[0].add_space(10.0);
+            }
+            Self::card_frame(p).show(&mut cols[right_idx], |ui| {
                 ui.set_width(ui.available_width());
-                ui.set_height(198.0);
+                if wide_play {
+                    ui.set_min_height(198.0);
+                }
 
                 section_kicker(ui, "RENDIMIENTO OPEN GMK", p.accent_primary);
                 ui.add_space(6.0);
@@ -2057,20 +2072,28 @@ impl LauncherApp {
                 }
             });
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Servidor:").size(12.0).color(p.text_secondary));
-                if ui.add(egui::TextEdit::singleline(&mut self.config.online.server).desired_width(175.0)).changed() {
-                    changed = true;
-                }
-                ui.label(RichText::new("Entrenador:").size(12.0).color(p.text_secondary));
-                if ui.add(egui::TextEdit::singleline(&mut self.config.online.name).desired_width(110.0)).changed() {
-                    changed = true;
-                }
-                ui.label(RichText::new("Sala:").size(12.0).color(p.text_secondary));
-                if ui.add(egui::TextEdit::singleline(&mut self.config.online.room).desired_width(90.0)).changed() {
-                    changed = true;
-                }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Servidor (IP:Puerto)").size(11.0).color(p.text_muted));
+                    if ui.add(egui::TextEdit::singleline(&mut self.config.online.server).desired_width(175.0)).changed() {
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Tu Nombre").size(11.0).color(p.text_muted));
+                    if ui.add(egui::TextEdit::singleline(&mut self.config.online.name).desired_width(115.0)).changed() {
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Sala").size(11.0).color(p.text_muted));
+                    if ui.add(egui::TextEdit::singleline(&mut self.config.online.room).desired_width(95.0)).changed() {
+                        changed = true;
+                    }
+                });
             });
 
             ui.add_space(6.0);
@@ -2239,7 +2262,7 @@ impl LauncherApp {
                         });
                 }
             } else {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Puerto LAN:").size(12.0).color(p.text_secondary));
                     ui.add(egui::TextEdit::singleline(&mut self.lan_port_input).desired_width(64.0));
                     if action_pill_button(ui, "Iniciar Sala LAN (1-Click)", true, p).clicked() {
@@ -2339,64 +2362,72 @@ impl LauncherApp {
 
         ui.add_space(10.0);
 
-        // Tarjeta 3: Diagnóstico Clean-Room y Latencia TCP
+        // Tarjeta 3: Diagnóstico Clean-Room y Latencia TCP (colapsable para mantener limpia la vista)
         let specs = online_diag::get_cleanroom_summary();
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "DIAGNÓSTICO CLEAN-ROOM Y PROBE TCP", p.accent_secondary);
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "Módulos activos: WCFG ({} campos) • Trade ({} campos) • Guardia Z063 ({} líneas)",
-                    specs.wcfg_fields, specs.trade_fields, specs.sec_secret_lines
-                ))
-                .size(12.5)
-                .color(p.text_secondary),
-            );
-            ui.label(
-                RichText::new("Todas las pruebas de red son manuales y offline por defecto.")
-                    .size(11.5)
-                    .color(p.text_muted),
-            );
-            ui.add_space(10.0);
+            egui::CollapsingHeader::new(
+                RichText::new("Herramientas técnicas Clean-Room y Probe TCP")
+                    .size(12.5)
+                    .color(p.accent_secondary)
+                    .strong(),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Módulos activos: WCFG ({} campos) • Trade ({} campos) • Guardia Z063 ({} líneas)",
+                        specs.wcfg_fields, specs.trade_fields, specs.sec_secret_lines
+                    ))
+                    .size(12.0)
+                    .color(p.text_secondary),
+                );
+                ui.label(
+                    RichText::new("Todas las pruebas de red son manuales y offline por defecto.")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.add_space(8.0);
 
-            if action_pill_button(ui, "Ejecutar auto-test Loopback TCP (127.0.0.1)", true, p).clicked() {
-                match online_diag::run_local_loopback_selftest() {
-                    Ok(msg) => {
-                        self.net_probe_result = Some((msg.clone(), false));
-                        self.notify(msg, false);
-                    }
-                    Err(e) => {
-                        self.net_probe_result = Some((e.clone(), true));
-                        self.notify(e, true);
+                if action_pill_button(ui, "Ejecutar auto-test Loopback TCP (127.0.0.1)", true, p).clicked() {
+                    match online_diag::run_local_loopback_selftest() {
+                        Ok(msg) => {
+                            self.net_probe_result = Some((msg.clone(), false));
+                            self.notify(msg, false);
+                        }
+                        Err(e) => {
+                            self.net_probe_result = Some((e.clone(), true));
+                            self.notify(e, true);
+                        }
                     }
                 }
-            }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Host:").size(12.0).color(p.text_secondary));
-                ui.add(egui::TextEdit::singleline(&mut self.net_probe_host).desired_width(160.0));
-                ui.label(RichText::new("Puerto:").size(12.0).color(p.text_secondary));
-                ui.add(egui::TextEdit::singleline(&mut self.net_probe_port).desired_width(60.0));
-                if action_pill_button(ui, "Probar latencia TCP", false, p).clicked() {
-                    let port = self.net_probe_port.trim().parse::<u16>().unwrap_or(7777);
-                    match online_diag::probe_tcp_endpoint(&self.net_probe_host, port) {
-                        Ok(msg) => self.net_probe_result = Some((msg, false)),
-                        Err(e) => self.net_probe_result = Some((e, true)),
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Host:").size(12.0).color(p.text_secondary));
+                    ui.add(egui::TextEdit::singleline(&mut self.net_probe_host).desired_width(160.0));
+                    ui.label(RichText::new("Puerto:").size(12.0).color(p.text_secondary));
+                    ui.add(egui::TextEdit::singleline(&mut self.net_probe_port).desired_width(60.0));
+                    if action_pill_button(ui, "Probar latencia TCP", false, p).clicked() {
+                        let port = self.net_probe_port.trim().parse::<u16>().unwrap_or(7777);
+                        match online_diag::probe_tcp_endpoint(&self.net_probe_host, port) {
+                            Ok(msg) => self.net_probe_result = Some((msg, false)),
+                            Err(e) => self.net_probe_result = Some((e, true)),
+                        }
                     }
+                });
+
+                if let Some((msg, is_err)) = &self.net_probe_result {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(12.0)
+                            .color(if *is_err { p.accent_red } else { p.accent_green })
+                            .strong(),
+                    );
                 }
             });
-
-            if let Some((msg, is_err)) = &self.net_probe_result {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(msg)
-                        .size(12.0)
-                        .color(if *is_err { p.accent_red } else { p.accent_green })
-                        .strong(),
-                );
-            }
         });
     }
 
