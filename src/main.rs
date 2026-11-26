@@ -5,6 +5,7 @@ mod cache;
 mod config;
 mod controls;
 mod importer;
+mod lan_server;
 mod mods_manager;
 mod online_diag;
 mod runner;

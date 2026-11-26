@@ -2,6 +2,7 @@ use crate::cache::AssetCache;
 use crate::config::{FpsMode, LauncherConfig, ProcessPriority, ThemePreset};
 use crate::controls::{self, ControlBinding, GamepadMonitor, VALID_TARGET_KEYS};
 use crate::importer::{GameImporter, ImportProgress};
+use crate::lan_server::{self, DiscoveredLanRoom, LanServerHandle, LocalIpEntry, DEFAULT_LAN_PORT};
 use crate::mods_manager::{CustomModInfo, ModsManager};
 use crate::online_diag;
 use crate::runner::{EngineSupervisor, RunnerEvent, RunnerStatus};
@@ -122,6 +123,10 @@ pub struct LauncherApp {
     net_probe_host: String,
     net_probe_port: String,
     net_probe_result: Option<(String, bool)>,
+    lan_server: Option<LanServerHandle>,
+    lan_port_input: String,
+    local_ips: Vec<LocalIpEntry>,
+    discovered_rooms: Vec<DiscoveredLanRoom>,
 }
 
 impl LauncherApp {
@@ -188,6 +193,10 @@ impl LauncherApp {
             net_probe_host: "127.0.0.1".to_string(),
             net_probe_port: "7777".to_string(),
             net_probe_result: None,
+            lan_server: None,
+            lan_port_input: DEFAULT_LAN_PORT.to_string(),
+            local_ips: Vec::new(),
+            discovered_rooms: Vec::new(),
         }
     }
 
@@ -1684,7 +1693,10 @@ impl LauncherApp {
                         .refresh_pads();
                     self.settings_subtab = SettingsSubTab::GamepadAndControls;
                 }
-                if action_pill_button(ui, "Red Clean-Room", self.settings_subtab == SettingsSubTab::OnlineCleanroom, p).clicked() {
+                if action_pill_button(ui, "Online y LAN", self.settings_subtab == SettingsSubTab::OnlineCleanroom, p).clicked() {
+                    if self.local_ips.is_empty() {
+                        self.local_ips = lan_server::detect_local_ipv4s();
+                    }
                     self.settings_subtab = SettingsSubTab::OnlineCleanroom;
                 }
                 if action_pill_button(ui, "Actualizaciones", self.settings_subtab == SettingsSubTab::Updates, p).clicked() {
@@ -1906,10 +1918,238 @@ impl LauncherApp {
     }
 
     fn render_settings_online(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        // Tarjeta 1: Configuración de modo Online / LAN (reloaded-online.json)
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "CONEXIÓN ONLINE / LAN (RELOADED-ONLINE.JSON)", p.accent_primary);
+            ui.add_space(6.0);
+
+            let mut changed = false;
+            if animated_toggle(
+                ui,
+                &mut self.config.online.enabled,
+                "Activar modo Online / LAN al iniciar el juego",
+                Some("Escribe reloaded-online.json automáticamente en la carpeta del juego"),
+                p,
+            ) {
+                changed = true;
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Protocolo:").size(12.0).color(p.text_secondary));
+                let is_relay = !self.config.online.protocol.eq_ignore_ascii_case("zibelan");
+                if action_pill_button(ui, "Relay LAN (Wi-Fi / Hotspot)", is_relay, p).clicked() {
+                    self.config.online.protocol = "relay".to_string();
+                    self.config.online.mode = "relay".to_string();
+                    if self.config.online.server == "64.177.48.215:5000" || self.config.online.server.trim().is_empty() {
+                        self.config.online.server = "127.0.0.1:7777".to_string();
+                    }
+                    changed = true;
+                }
+                if action_pill_button(ui, "Zibelan (Servidor Público)", !is_relay, p).clicked() {
+                    self.config.online.protocol = "zibelan".to_string();
+                    self.config.online.mode = "zibelan".to_string();
+                    if self.config.online.server == "127.0.0.1:7777" || self.config.online.server.trim().is_empty() {
+                        self.config.online.server = "64.177.48.215:5000".to_string();
+                    }
+                    changed = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Servidor:").size(12.0).color(p.text_secondary));
+                if ui.add(egui::TextEdit::singleline(&mut self.config.online.server).desired_width(175.0)).changed() {
+                    changed = true;
+                }
+                ui.label(RichText::new("Entrenador:").size(12.0).color(p.text_secondary));
+                if ui.add(egui::TextEdit::singleline(&mut self.config.online.name).desired_width(110.0)).changed() {
+                    changed = true;
+                }
+                ui.label(RichText::new("Sala:").size(12.0).color(p.text_secondary));
+                if ui.add(egui::TextEdit::singleline(&mut self.config.online.room).desired_width(90.0)).changed() {
+                    changed = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if action_pill_button(ui, "Guardar configuración Online", false, p).clicked() {
+                    self.config.online = self.config.online.normalized();
+                    let _ = self.config.save();
+                    match self.config.online.write_to_game_dir(&self.config.game_path) {
+                        Ok(path) => self.notify(format!("Guardado en {:?}", path.file_name().unwrap_or_default()), false),
+                        Err(e) => self.notify(format!("No se pudo escribir reloaded-online.json: {}", e), true),
+                    }
+                }
+            });
+
+            if changed {
+                let _ = self.config.save();
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Tarjeta 2: Mini-Servidor LAN 1-Click + Auto-Descubrimiento Wi-Fi / Hotspot
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "SALA LAN / HOTSPOT (1-CLICK, SIN INTERNET)", p.accent_green);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Para jugar de a 2 en el mismo Wi-Fi (con o sin internet) o compartiendo Hotspot desde tu laptop.")
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+            ui.add_space(8.0);
+
+            if let Some(srv) = &self.lan_server {
+                let snap = srv.snapshot();
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+
+                ui.horizontal(|ui| {
+                    status_dot(ui, p.accent_green);
+                    ui.label(
+                        RichText::new(format!("Sala LAN activa en TCP :{}  •  {} jugador(es)", snap.port, snap.player_names.len()))
+                            .size(13.0)
+                            .color(p.accent_green)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_pill_button(ui, "Detener Sala LAN", false, p).clicked() {
+                            self.lan_server = None;
+                            self.notify("Sala LAN detenida.", false);
+                        }
+                        if action_pill_button(ui, "Conectar este PC (127.0.0.1)", true, p).clicked() {
+                            self.config.online.enabled = true;
+                            self.config.online.protocol = "relay".to_string();
+                            self.config.online.mode = "relay".to_string();
+                            self.config.online.server = format!("127.0.0.1:{}", snap.port);
+                            let _ = self.config.save();
+                            let _ = self.config.online.write_to_game_dir(&self.config.game_path);
+                            self.notify("Este PC apuntando a tu Sala LAN local.", false);
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                if self.local_ips.is_empty() {
+                    self.local_ips = lan_server::detect_local_ipv4s();
+                }
+                if !self.local_ips.is_empty() {
+                    ui.label(RichText::new("Comparte una de estas direcciones con el otro PC:").size(11.5).color(p.text_muted));
+                    for entry in self.local_ips.clone() {
+                        let target = format!("{}:{}", entry.ip, snap.port);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("• {}:", entry.label)).size(11.5).color(p.text_secondary));
+                            ui.label(RichText::new(&target).size(12.0).color(p.text_primary).strong());
+                            if action_pill_button(ui, "Copiar", false, p).clicked() {
+                                ui.ctx().copy_text(target.clone());
+                                self.notify(format!("Copiado {}", target), false);
+                            }
+                        });
+                    }
+                }
+
+                if !snap.player_names.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Conectados: {}", snap.player_names.join(", ")))
+                            .size(11.5)
+                            .color(p.accent_secondary),
+                    );
+                }
+
+                if !snap.logs.is_empty() {
+                    ui.add_space(6.0);
+                    let tail: Vec<String> = snap.logs.iter().rev().take(5).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+                    egui::Frame::none()
+                        .fill(p.bg_control)
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for line in tail {
+                                ui.label(RichText::new(line).size(11.0).color(p.text_muted));
+                            }
+                        });
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Puerto LAN:").size(12.0).color(p.text_secondary));
+                    ui.add(egui::TextEdit::singleline(&mut self.lan_port_input).desired_width(64.0));
+                    if action_pill_button(ui, "Iniciar Sala LAN (1-Click)", true, p).clicked() {
+                        let port = self.lan_port_input.trim().parse::<u16>().unwrap_or(DEFAULT_LAN_PORT);
+                        match LanServerHandle::start(
+                            port,
+                            self.config.online.room.clone(),
+                            self.config.online.name.clone(),
+                            true,
+                        ) {
+                            Ok(handle) => {
+                                let p_num = handle.port;
+                                self.lan_server = Some(handle);
+                                self.local_ips = lan_server::detect_local_ipv4s();
+                                self.config.online.enabled = true;
+                                self.config.online.protocol = "relay".to_string();
+                                self.config.online.mode = "relay".to_string();
+                                self.config.online.server = format!("127.0.0.1:{}", p_num);
+                                let _ = self.config.save();
+                                let _ = self.config.online.write_to_game_dir(&self.config.game_path);
+                                self.notify(format!("Sala LAN abierta en puerto {}.", p_num), false);
+                            }
+                            Err(e) => self.notify(e, true),
+                        }
+                    }
+
+                    if action_pill_button(ui, "Buscar Salas en Wi-Fi / LAN", false, p).clicked() {
+                        self.discovered_rooms = lan_server::discover_lan_rooms(450);
+                        if self.discovered_rooms.is_empty() {
+                            self.notify("No se detectaron salas LAN activas en el Wi-Fi.", false);
+                        } else {
+                            self.notify(format!("{} sala(s) LAN encontrada(s).", self.discovered_rooms.len()), false);
+                        }
+                    }
+
+                    if action_pill_button(ui, "Refrescar IPs", false, p).clicked() {
+                        self.local_ips = lan_server::detect_local_ipv4s();
+                    }
+                });
+
+                if !self.discovered_rooms.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Salas detectadas en la red:").size(12.0).color(p.accent_green).strong());
+                    for rm in self.discovered_rooms.clone() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} — Sala '{}' ({} jug.) [{}]", rm.host_name, rm.room, rm.players, rm.addr))
+                                    .size(12.0)
+                                    .color(p.text_primary),
+                            );
+                            if action_pill_button(ui, "Unirse", true, p).clicked() {
+                                self.config.online.enabled = true;
+                                self.config.online.protocol = "relay".to_string();
+                                self.config.online.mode = "relay".to_string();
+                                self.config.online.server = rm.addr.clone();
+                                self.config.online.room = rm.room.clone();
+                                let _ = self.config.save();
+                                let _ = self.config.online.write_to_game_dir(&self.config.game_path);
+                                self.notify(format!("Conectado a sala de {} ({}).", rm.host_name, rm.addr), false);
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Tarjeta 3: Diagnóstico Clean-Room y Latencia TCP
         let specs = online_diag::get_cleanroom_summary();
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "PROTOCOLO CLEAN-ROOM Y ZIBELAN", p.accent_secondary);
+            section_kicker(ui, "DIAGNÓSTICO CLEAN-ROOM Y PROBE TCP", p.accent_secondary);
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(

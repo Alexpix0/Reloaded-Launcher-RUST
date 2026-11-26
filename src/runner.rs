@@ -170,6 +170,21 @@ impl EngineSupervisor {
             cmd.env("OPENGMK_CONTROLS", &controls_path);
         }
 
+        if config.online.enabled {
+            let _ = config.online.write_to_game_dir(&config.game_path);
+            let game_dir = if config.game_path.is_file() {
+                config.game_path.parent().unwrap_or_else(|| Path::new("."))
+            } else {
+                config.game_path.as_path()
+            };
+            let paquete = game_dir.join("online.paquete");
+            if paquete.is_file() {
+                cmd.env("RELOADED_PAQUETE", &paquete);
+            }
+        } else {
+            let _ = config.online.write_to_game_dir(&config.game_path);
+        }
+
         if let Some(render_mode) = config.fps_mode.to_arg() {
             cmd.arg("-R").arg(render_mode);
         }

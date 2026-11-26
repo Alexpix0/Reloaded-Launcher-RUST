@@ -84,6 +84,107 @@ impl Default for ProcessPriority {
 fn default_true() -> bool {
     true
 }
+
+fn default_online_protocol() -> String {
+    "relay".to_string()
+}
+
+fn default_online_server() -> String {
+    "127.0.0.1:7777".to_string()
+}
+
+fn default_online_name() -> String {
+    "Jugador".to_string()
+}
+
+fn default_online_room() -> String {
+    "mundo".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlineEngineConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_online_protocol")]
+    pub protocol: String,
+    #[serde(default = "default_online_protocol")]
+    pub mode: String,
+    #[serde(default = "default_online_server")]
+    pub server: String,
+    #[serde(default = "default_online_name")]
+    pub name: String,
+    #[serde(default = "default_online_room")]
+    pub room: String,
+    #[serde(default)]
+    pub bridge_upstream: String,
+}
+
+impl Default for OnlineEngineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protocol: default_online_protocol(),
+            mode: default_online_protocol(),
+            server: default_online_server(),
+            name: default_online_name(),
+            room: default_online_room(),
+            bridge_upstream: String::new(),
+        }
+    }
+}
+
+impl OnlineEngineConfig {
+    pub fn normalized(&self) -> Self {
+        let proto = if self.protocol.eq_ignore_ascii_case("zibelan") {
+            "zibelan".to_string()
+        } else {
+            "relay".to_string()
+        };
+        let fallback = if proto == "zibelan" {
+            "64.177.48.215:5000"
+        } else {
+            "127.0.0.1:7777"
+        };
+        let srv = self.server.trim();
+        let server = if srv.is_empty() {
+            fallback.to_string()
+        } else {
+            srv.to_string()
+        };
+        let name = if self.name.trim().is_empty() {
+            "Jugador".to_string()
+        } else {
+            self.name.trim().to_string()
+        };
+        let room = if self.room.trim().is_empty() {
+            "mundo".to_string()
+        } else {
+            self.room.trim().to_string()
+        };
+        Self {
+            enabled: self.enabled,
+            protocol: proto.clone(),
+            mode: proto,
+            server,
+            name,
+            room,
+            bridge_upstream: self.bridge_upstream.trim().to_string(),
+        }
+    }
+
+    pub fn write_to_game_dir(&self, game_path: &Path) -> Result<PathBuf, std::io::Error> {
+        let dir = if game_path.is_file() {
+            game_path.parent().unwrap_or_else(|| Path::new("."))
+        } else {
+            game_path
+        };
+        let target = dir.join("reloaded-online.json");
+        let json = serde_json::to_string_pretty(&self.normalized())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        crate::saves::atomic_write_file(&target, json.as_bytes())?;
+        Ok(target)
+    }
+}
 fn default_crt_aberration() -> f32 {
     0.002
 }
@@ -147,6 +248,8 @@ pub struct LauncherConfig {
     pub last_tab: u8,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub online: OnlineEngineConfig,
 }
 
 impl Default for LauncherConfig {
@@ -176,6 +279,7 @@ impl Default for LauncherConfig {
             window_size: default_window_size(),
             last_tab: 0,
             minimize_to_tray: true,
+            online: OnlineEngineConfig::default(),
         }
     }
 }
