@@ -50,7 +50,9 @@ flowchart LR
    - Speedhack nativo (`x0.5 | x1 | x2 | x4 | x8 | x10 | personalizado ±0.5x hasta x20`) con bloqueo automático en `x1.0` dentro de **Zibelan Público**, cambio en vivo de FPS/Shaders, overlay `FPS + ms` y respaldo rápido de `.sav`.
    - **Endurecimiento Integral & Auditoría Técnica (`v1.1.1`)**: streaming WinHTTP C sin truncado (`winopt_http_download_to_file`), Sync Online 100% Rust con verificación SHA-256, `AppPaths` portable/`%LOCALAPPDATA%`, instancia única Win32, guardias RAII/backups `.bak` atómicos, cachés UI con TTL + debounce, calibración unipolar/bipolar de gatillos `LT/RT`, logger rotativo (`logs/launcher.log`), relay LAN acotado y `275/275` tests offline aprobados.
    - **Hotfix OpenGMK (`v1.1.2`)**: renderizado nítido `1.0x` con fuente Arimo integrada y paleta BGR real en el Menú Rápido in-game, y soporte nativo completo de **Pantalla Completa (`F4` / `Alt+Enter` / `window_set_fullscreen` / `action_fullscreen`)** preservando tamaño y estado maximizado de ventana.
-6 
+   - **Parche `v1.1.3` — Fidelidad Original *The Last Beta* & Menú Rápido Responsivo**:
+     - Restauración fiel de los atajos nativos de GM8 / *Pokémon Reloaded: The Last Beta*: **`F1`** (`help_dialog.info` integrado del `.exe`), **`F2`** (reiniciar partida), **`F3`** (desbloqueado del antiguo secuestro `[battle-test]` para abrir el diálogo de *cheats* original in-game), **`F4`** / `Alt+Enter` (pantalla completa nativa sin bloqueo de cambio de resolución), **`F5`** / **`F6`** (guardado y carga rápida), **`F7`** (cambio de estilo/aspecto de pantalla `16:9` / `4:3` / `4:8` protegido en pantalla completa + `window_center` nativo en Win32) y **`F9`** (captura PNG instantánea en `screenshots/`).
+     - **Menú Rápido In-Game 100% responsivo (`compute_quick_menu_*`)**: fuente Arimo nítida a escala entera (`1x`/`2x`), diseño compacto apilado en pantallas estrechas/verticales (`4:8`, `< 470px`) o amplio en `16:9`/`4:3` y márgenes dinámicos validados entre `320×240` y `1920×1080`.
 ---
 
 ## Fase 4 (`v1.2.0`) — Lobby LAN Visual, Ping/Jitter y Control Total de Red *(SIGUIENTE — Ideas 14–18)*
