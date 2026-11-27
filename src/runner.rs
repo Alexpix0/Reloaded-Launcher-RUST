@@ -1,7 +1,9 @@
 use crate::config::{LauncherConfig, ProcessPriority};
 use crate::importer::GameImporter;
+use crate::online_sync::{inspect_engine_binary, EngineBinaryKind};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
+use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -149,7 +151,8 @@ impl EngineSupervisor {
         events
     }
 
-    /// Localiza el binario ejecutable estándar de OpenGMK (`gm8emulator.exe`)
+    /// Localiza el binario ejecutable estándar de OpenGMK (`gm8emulator.exe`),
+    /// rechazando cualquier ejecutable que sea un lanzador GUI externo.
     pub fn resolve_runner_path(cfg_path: &Path) -> Option<PathBuf> {
         let candidates = [
             cfg_path.to_path_buf(),
@@ -159,10 +162,16 @@ impl EngineSupervisor {
             PathBuf::from("../reloaded-android-1.0.0 TO .EXE/src/OpenGMK/target/debug/gm8emulator.exe"),
         ];
 
-        candidates.into_iter().find(|p| p.is_file())
+        candidates.into_iter().find(|p| {
+            matches!(
+                inspect_engine_binary(p),
+                EngineBinaryKind::CleanroomMotor | EngineBinaryKind::OfficialOnlineMotor
+            )
+        })
     }
 
-    /// Localiza el motor oficial OpenGMK Online (`bin/gm8emulator-online.exe`) si fue descargado o importado.
+    /// Localiza el motor directo oficial OpenGMK Online (`bin/gm8emulator-online.exe`),
+    /// verificando estrictamente que sea un motor real (`motor64`) y nunca un lanzador externo.
     pub fn resolve_online_runner_path(cfg_path: &Path) -> Option<PathBuf> {
         let candidates = [
             crate::online_sync::online_engine_path(cfg_path),
@@ -170,17 +179,31 @@ impl EngineSupervisor {
             PathBuf::from("gm8emulator-online.exe"),
         ];
 
-        candidates.into_iter().find(|p| p.is_file())
+        candidates
+            .into_iter()
+            .find(|p| inspect_engine_binary(p) == EngineBinaryKind::OfficialOnlineMotor)
     }
 
-    /// Elige el motor óptimo: `gm8emulator-online.exe` si el modo Online está activo y disponible; si no, `gm8emulator.exe`.
+    /// Devuelve verdadero si existe un ejecutable GUI inválido ocupando `gm8emulator-online.exe`.
+    pub fn has_invalid_online_launcher_stub(cfg_path: &Path) -> bool {
+        [
+            crate::online_sync::online_engine_path(cfg_path),
+            PathBuf::from("bin").join("gm8emulator-online.exe"),
+        ]
+        .iter()
+        .any(|p| inspect_engine_binary(p) == EngineBinaryKind::ExternalLauncherGui)
+    }
+
+    /// Elige el motor correcto según el modo:
+    /// - Offline: `gm8emulator.exe` directo
+    /// - LAN / Hotspot: `gm8emulator.exe` limpio (lee `reloaded-online.json` -> Sala LAN)
+    /// - Zibelan Público: `gm8emulator-online.exe` oficial (lee `online.paquete` + `mundo.txt`)
     pub fn select_runner_for_config(config: &LauncherConfig) -> Option<PathBuf> {
-        if config.online.enabled {
-            if let Some(online_exe) = Self::resolve_online_runner_path(&config.runner_path) {
-                return Some(online_exe);
-            }
+        if config.online.enabled && config.online.protocol.eq_ignore_ascii_case("zibelan") {
+            Self::resolve_online_runner_path(&config.runner_path)
+        } else {
+            Self::resolve_runner_path(&config.runner_path)
         }
-        Self::resolve_runner_path(&config.runner_path)
     }
 
     fn resolve_game_file(config: &LauncherConfig) -> PathBuf {
@@ -189,6 +212,89 @@ impl EngineSupervisor {
         } else {
             let (_, detected_exe) = GameImporter::check_game_folder(&config.game_path);
             detected_exe.unwrap_or_else(|| config.game_path.clone())
+        }
+    }
+
+    fn check_tcp_reachable(server: &str, timeout_ms: u64) -> Result<(), String> {
+        let addr = server
+            .trim()
+            .to_socket_addrs()
+            .map_err(|e| format!("Dirección de servidor inválida '{}': {}", server, e))?
+            .next()
+            .ok_or_else(|| format!("Sin dirección válida para '{}'.", server))?;
+        TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms))
+            .map(|_| ())
+            .map_err(|e| format!("No responde {} ({})", server, e))
+    }
+
+    /// Verificación íntegra previa al lanzamiento según modo:
+    /// Offline (directo), LAN (motor directo + `reloaded-online.json` + TCP LAN vivo)
+    /// u Online Público (motor64 oficial verificado + `online.paquete` + `mundo.txt` + TCP Zibelan).
+    pub fn verify_launch_integrity(config: &LauncherConfig) -> Result<PathBuf, String> {
+        let game_file = Self::resolve_game_file(config);
+        if !game_file.is_file() {
+            return Err(format!(
+                "No se encontró el ejecutable del juego en: {:?}",
+                config.game_path
+            ));
+        }
+
+        let game_dir = if config.game_path.is_file() {
+            config.game_path.parent().unwrap_or_else(|| Path::new("."))
+        } else {
+            config.game_path.as_path()
+        };
+
+        if !config.online.enabled {
+            let runner = Self::resolve_runner_path(&config.runner_path).ok_or_else(|| {
+                format!(
+                    "No se encontró un motor OpenGMK válido en: {:?}",
+                    config.runner_path
+                )
+            })?;
+            let _ = config.online.write_to_game_dir(&config.game_path);
+            return Ok(runner);
+        }
+
+        let norm = config.online.normalized();
+        if norm.protocol.eq_ignore_ascii_case("zibelan") {
+            if Self::has_invalid_online_launcher_stub(&config.runner_path) {
+                return Err("Se detectó un lanzador GUI externo en bin/gm8emulator-online.exe. Ve a Online & LAN y pulsa 'Descargar Todo Online Oficial' para instalar motor64 real.".to_string());
+            }
+            let runner = Self::resolve_online_runner_path(&config.runner_path).ok_or_else(|| {
+                "Falta el motor oficial gm8emulator-online.exe (motor64). Pulsa 'Descargar Todo Online Oficial' en Online & LAN.".to_string()
+            })?;
+            let pack = game_dir.join("online.paquete");
+            let pack_ok = std::fs::metadata(&pack).map(|m| m.len() >= 1024).unwrap_or(false);
+            if !pack_ok {
+                return Err("Falta o está corrupto game/online.paquete. Sincroniza el Pack Online primero.".to_string());
+            }
+            if !game_dir.join("data").join("text").join("mundo.txt").is_file() {
+                return Err("Falta game/data/text/mundo.txt. Sincroniza el Pack Online primero.".to_string());
+            }
+            Self::check_tcp_reachable(&norm.server, 1800).map_err(|e| {
+                format!(
+                    "Zibelan Público no responde ({}). Revisa internet o usa modo LAN / Offline.",
+                    e
+                )
+            })?;
+            let _ = norm.write_to_game_dir(&config.game_path);
+            Ok(runner)
+        } else {
+            let runner = Self::resolve_runner_path(&config.runner_path).ok_or_else(|| {
+                format!(
+                    "No se encontró un motor OpenGMK válido para LAN en: {:?}",
+                    config.runner_path
+                )
+            })?;
+            Self::check_tcp_reachable(&norm.server, 450).map_err(|_| {
+                format!(
+                    "No hay Sala LAN activa en {}. Inicia 'Host LAN (Wi-Fi)' o revisa la IP y el Firewall (7777).",
+                    norm.server
+                )
+            })?;
+            let _ = norm.write_to_game_dir(&config.game_path);
+            Ok(runner)
         }
     }
 
@@ -216,26 +322,30 @@ impl EngineSupervisor {
             cmd.env("OPENGMK_CONTROLS", &controls_path);
         }
 
-        if config.online.enabled {
-            let _ = config.online.write_to_game_dir(&config.game_path);
-            let game_dir = if config.game_path.is_file() {
-                config.game_path.parent().unwrap_or_else(|| Path::new("."))
-            } else {
-                config.game_path.as_path()
-            };
+        let norm = config.online.normalized();
+        let _ = norm.write_to_game_dir(&config.game_path);
+        let game_dir = if config.game_path.is_file() {
+            config.game_path.parent().unwrap_or_else(|| Path::new("."))
+        } else {
+            config.game_path.as_path()
+        };
+        let sf2 = game_dir.join("musica.sf2");
+        if sf2.is_file() {
+            cmd.env("OPENGMK_SOUNDFONT", &sf2);
+        }
+
+        // Solo el modo Zibelan Público inyecta RELOADED_PAQUETE al motor64 oficial;
+        // Offline y LAN corren directo sobre gm8emulator.exe sin cargar paquete público.
+        if norm.enabled && norm.protocol.eq_ignore_ascii_case("zibelan") {
             let paquete = game_dir.join("online.paquete");
             if paquete.is_file() {
                 cmd.env("RELOADED_PAQUETE", &paquete);
-            }
-            let sf2 = game_dir.join("musica.sf2");
-            if sf2.is_file() {
-                cmd.env("OPENGMK_SOUNDFONT", &sf2);
             }
             if std::env::var_os("OPENGMK_RENDERER").is_none() {
                 cmd.env("OPENGMK_RENDERER", "auto");
             }
         } else {
-            let _ = config.online.write_to_game_dir(&config.game_path);
+            cmd.env_remove("RELOADED_PAQUETE");
         }
 
         if let Some(render_mode) = config.fps_mode.to_arg() {
@@ -291,8 +401,7 @@ impl EngineSupervisor {
 
     /// Lanza el motor directamente en modo bloqueante (para CLI `--play`)
     pub fn launch_direct_blocking(config: &LauncherConfig) -> Result<i32, String> {
-        let runner_exe = Self::select_runner_for_config(config)
-            .ok_or_else(|| format!("No se encontró el runner OpenGMK en: {:?}", config.runner_path))?;
+        let runner_exe = Self::verify_launch_integrity(config)?;
         let game_file = Self::resolve_game_file(config);
         let mut cmd = Self::build_command(&runner_exe, &game_file, config);
         let mut child = cmd
@@ -309,9 +418,7 @@ impl EngineSupervisor {
 
     /// Lanza el motor de forma desacoplada con supervisión activa y captura de logs en vivo
     pub fn launch(&mut self, config: &LauncherConfig) -> Result<(), String> {
-        let runner_exe = Self::select_runner_for_config(config)
-            .ok_or_else(|| format!("No se encontró el runner OpenGMK (gm8emulator.exe) en: {:?}", config.runner_path))?;
-
+        let runner_exe = Self::verify_launch_integrity(config)?;
         let game_file = Self::resolve_game_file(config);
         let mut cmd = Self::build_command(&runner_exe, &game_file, config);
         if !config.show_console {
@@ -424,5 +531,80 @@ impl EngineSupervisor {
         });
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::net::TcpListener;
+
+    fn make_temp_setup(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let game = base.join("game");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(game.join("data").join("text")).unwrap();
+
+        let clean_exe = bin.join("gm8emulator.exe");
+        let online_exe = bin.join("gm8emulator-online.exe");
+        let game_exe = game.join("Proyecto Reloaded.exe");
+        fs::write(&clean_exe, b"MZ...gm8emulator...reloaded-online.json").unwrap();
+        fs::write(&online_exe, b"MZ...gm8emulator...RELOADED_PAQUETE").unwrap();
+        fs::write(&game_exe, b"MZ_GAME").unwrap();
+        (base, clean_exe, online_exe, game)
+    }
+
+    #[test]
+    fn verify_launch_integrity_routes_offline_lan_and_public_cleanly() {
+        let (base, clean_exe, online_exe, game) = make_temp_setup("reloaded_runner_verify_v09");
+
+        // 1. Offline: usa gm8emulator.exe directo sin requerir red ni paquete
+        let mut cfg = LauncherConfig::default();
+        cfg.runner_path = clean_exe.clone();
+        cfg.game_path = game.clone();
+        cfg.online.enabled = false;
+        assert_eq!(
+            EngineSupervisor::verify_launch_integrity(&cfg).unwrap(),
+            clean_exe
+        );
+
+        // 2. LAN: usa gm8emulator.exe limpio (NO el motor público), exige TCP LAN vivo
+        cfg.online.enabled = true;
+        cfg.online.protocol = "relay".to_string();
+        cfg.online.server = "127.0.0.1:9".to_string();
+        assert!(EngineSupervisor::verify_launch_integrity(&cfg).is_err());
+
+        let lan_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let lan_port = lan_srv.local_addr().unwrap().port();
+        cfg.online.server = format!("127.0.0.1:{}", lan_port);
+        assert_eq!(
+            EngineSupervisor::verify_launch_integrity(&cfg).unwrap(),
+            clean_exe
+        );
+
+        // 3. Zibelan Público: bloquea launcher GUI externo aunque exista en bin/
+        cfg.online.protocol = "zibelan".to_string();
+        cfg.online.server = format!("127.0.0.1:{}", lan_port);
+        fs::write(
+            &online_exe,
+            b"MZ...WebView2Loader...Lanzador de Pokemon Reloaded Online",
+        )
+        .unwrap();
+        assert!(EngineSupervisor::has_invalid_online_launcher_stub(&cfg.runner_path));
+        assert!(EngineSupervisor::verify_launch_integrity(&cfg).is_err());
+
+        // Restaurar motor64 real y archivos de pack + mundo.txt
+        fs::write(&online_exe, b"MZ...gm8emulator...RELOADED_PAQUETE").unwrap();
+        fs::write(game.join("online.paquete"), vec![1u8; 2048]).unwrap();
+        fs::write(game.join("data").join("text").join("mundo.txt"), b"127.0.0.1\n5000\n").unwrap();
+        assert_eq!(
+            EngineSupervisor::verify_launch_integrity(&cfg).unwrap(),
+            online_exe
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

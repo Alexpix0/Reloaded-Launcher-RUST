@@ -329,19 +329,55 @@ impl LauncherApp {
             );
         }
 
+        if self.config.online.enabled && !self.config.online.protocol.eq_ignore_ascii_case("zibelan") {
+            let srv_addr = self.config.online.normalized().server;
+            let is_loopback = srv_addr.starts_with("127.0.0.1:")
+                || srv_addr.eq_ignore_ascii_case("localhost")
+                || srv_addr.to_ascii_lowercase().starts_with("localhost:");
+            if is_loopback && self.lan_server.is_none() {
+                self.start_lan_host_and_connect();
+            }
+        }
+
         let _ = ModsManager::sync_with_config(&self.config);
         match self.supervisor.launch(&self.config) {
             Ok(()) => {
                 append_audit_log(&self.config.backups_dir, "Lanzado OpenGMK");
-                self.notify(
-                    "Iniciando OpenGMK. El launcher se ocultará hasta que cierres el juego.",
-                    false,
-                );
+                let launch_msg = if !self.config.online.enabled {
+                    "Abriendo juego directo (Modo Offline)."
+                } else if self.config.online.protocol.eq_ignore_ascii_case("zibelan") {
+                    "Online verificado (motor64 directo): abriendo Pokémon Reloaded."
+                } else {
+                    "LAN verificado (gm8emulator directo): abriendo Pokémon Reloaded."
+                };
+                self.notify(launch_msg, false);
             }
             Err(e) => {
                 append_audit_log(&self.config.backups_dir, &format!("Error al lanzar: {}", e));
-                self.notify(format!("Error al lanzar: {}", e), true);
+                self.notify(format!("Verificación pre-lanzamiento: {}", e), true);
             }
+        }
+    }
+
+    fn import_online_exe_or_fetch(&mut self, path: &std::path::Path) {
+        match online_sync::import_online_engine_exe(path, &self.config.runner_path) {
+            Ok(msg) => {
+                self.refresh_all();
+                self.notify(msg, false);
+            }
+            Err(e) if e.starts_with("EXTERNAL_LAUNCHER_GUI:") => {
+                let bin_dir = online_sync::resolve_bin_dir(&self.config.runner_path);
+                online_sync::sync_online_pack_to_game(
+                    self.config.game_path.clone(),
+                    bin_dir,
+                    Arc::clone(&self.online_pack_state),
+                );
+                self.notify(
+                    "Lanzador GUI detectado: descargando automáticamente los archivos internos reales (motor64 + DLLs + pack).",
+                    false,
+                );
+            }
+            Err(e) => self.notify(e, true),
         }
     }
 
@@ -398,13 +434,7 @@ impl LauncherApp {
                     .map(|s| s.to_ascii_lowercase())
                     .unwrap_or_default();
                 if fname.contains("motor") || fname.contains("gm8emulator") || fname.contains("online") {
-                    match online_sync::import_online_engine_exe(&path, &self.config.runner_path) {
-                        Ok(msg) => {
-                            self.refresh_all();
-                            self.notify(msg, false);
-                        }
-                        Err(e) => self.notify(e, true),
-                    }
+                    self.import_online_exe_or_fetch(&path);
                 } else {
                     self.notify("Si es un motor Online, usa Importador → Importar motor Online (.exe).", false);
                 }
@@ -1656,13 +1686,7 @@ impl LauncherApp {
                         .add_filter("Motor / Ejecutable Online (.exe)", &["exe"])
                         .pick_file()
                     {
-                        match online_sync::import_online_engine_exe(&src, &self.config.runner_path) {
-                            Ok(msg) => {
-                                self.refresh_all();
-                                self.notify(msg, false);
-                            }
-                            Err(e) => self.notify(e, true),
-                        }
+                        self.import_online_exe_or_fetch(&src);
                     }
                 }
                 if action_pill_button(ui, "Importar archivo (.paquete / .txt / .sf2)...", false, p).clicked() {
@@ -2123,6 +2147,7 @@ impl LauncherApp {
         let bin_dir = online_sync::resolve_bin_dir(&self.config.runner_path);
         let has_online_motor = EngineSupervisor::resolve_online_runner_path(&self.config.runner_path).is_some();
         let has_legacy_motor = EngineSupervisor::resolve_runner_path(&self.config.runner_path).is_some();
+        let invalid_stub = EngineSupervisor::has_invalid_online_launcher_stub(&self.config.runner_path);
         let has_pack = game_dir.join("online.paquete").is_file();
         let has_world = game_dir.join("data/text/mundo.txt").is_file();
         let has_sfx = game_dir.join("musica.sf2").is_file();
@@ -2130,33 +2155,63 @@ impl LauncherApp {
         let has_json = game_dir.join("reloaded-online.json").is_file() && self.config.online.enabled;
         let is_zibelan = self.config.online.protocol.eq_ignore_ascii_case("zibelan");
 
-        // Tarjeta 0: Checklist Pre-Vuelo Online (5 comprobaciones rápidas)
+        // Tarjeta 0: Checklist Pre-Vuelo Online (5 comprobaciones reales por modo)
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "ESTADO PRE-VUELO ONLINE (5 CHECKS)", p.accent_green);
+            section_kicker(ui, "VERIFICACIÓN PRE-VUELO POR MODO (5 CHECKS)", p.accent_green);
             ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {
-                let (m_color, m_txt) = if has_online_motor {
+                let (m_color, m_txt) = if !self.config.online.enabled {
+                    if has_legacy_motor {
+                        (p.accent_green, "Motor Directo [OK]")
+                    } else {
+                        (p.accent_red, "Motor [Falta]")
+                    }
+                } else if !is_zibelan {
+                    if has_legacy_motor {
+                        (p.accent_green, "Motor LAN (gm8emulator) [OK]")
+                    } else {
+                        (p.accent_red, "Motor LAN [Falta]")
+                    }
+                } else if has_online_motor {
                     (p.accent_green, "Motor Online64 [OK]")
-                } else if has_legacy_motor {
-                    (p.accent_primary, "Solo Motor Legacy [Parcial]")
+                } else if invalid_stub {
+                    (p.accent_red, "Launcher GUI detectado [Inválido]")
                 } else {
-                    (p.accent_red, "Motor [Falta]")
+                    (p.accent_red, "Motor Online64 [Falta]")
                 };
                 status_dot(ui, m_color);
                 ui.label(RichText::new(m_txt).size(11.5).color(m_color).strong());
                 ui.add_space(10.0);
 
-                let pm_ok = has_pack && has_world;
-                let pm_col = if pm_ok { p.accent_green } else { p.accent_red };
-                status_dot(ui, pm_col);
-                ui.label(
-                    RichText::new(if pm_ok { "Pack + Mundo [OK]" } else { "Pack / Mundo [Falta]" })
-                        .size(11.5)
-                        .color(pm_col)
-                        .strong(),
-                );
+                if !self.config.online.enabled {
+                    status_dot(ui, p.accent_green);
+                    ui.label(
+                        RichText::new("Modo Offline [Juego directo]")
+                            .size(11.5)
+                            .color(p.accent_green)
+                            .strong(),
+                    );
+                } else if !is_zibelan {
+                    status_dot(ui, p.accent_green);
+                    ui.label(
+                        RichText::new("Protocolo LAN ROZ [Sin internet OK]")
+                            .size(11.5)
+                            .color(p.accent_green)
+                            .strong(),
+                    );
+                } else {
+                    let pm_ok = has_pack && has_world;
+                    let pm_col = if pm_ok { p.accent_green } else { p.accent_red };
+                    status_dot(ui, pm_col);
+                    ui.label(
+                        RichText::new(if pm_ok { "Pack + Mundo [OK]" } else { "Pack / Mundo [Falta]" })
+                            .size(11.5)
+                            .color(pm_col)
+                            .strong(),
+                    );
+                }
                 ui.add_space(10.0);
 
                 let sv_col = if has_save { p.accent_green } else { p.accent_primary };
@@ -2168,19 +2223,29 @@ impl LauncherApp {
                 );
                 ui.add_space(10.0);
 
-                let js_col = if has_json { p.accent_green } else { p.text_muted };
+                let js_col = if !self.config.online.enabled || has_json {
+                    p.accent_green
+                } else {
+                    p.accent_primary
+                };
                 status_dot(ui, js_col);
                 ui.label(
-                    RichText::new(if has_json { "Config JSON [Activo]" } else { "Config JSON [Inactivo]" })
-                        .size(11.5)
-                        .color(js_col),
+                    RichText::new(if !self.config.online.enabled {
+                        "Online JSON [Apagado]"
+                    } else if has_json {
+                        "Config JSON [Activo]"
+                    } else {
+                        "Config JSON [Al iniciar]"
+                    })
+                    .size(11.5)
+                    .color(js_col),
                 );
                 ui.add_space(10.0);
 
-                let (net_col, net_txt) = if let Some(srv) = &self.lan_server {
-                    (p.accent_green, format!("Host LAN :{}", srv.port))
-                } else if !self.config.online.enabled {
+                let (net_col, net_txt) = if !self.config.online.enabled {
                     (p.text_muted, "Red [Offline]".to_string())
+                } else if let Some(srv) = &self.lan_server {
+                    (p.accent_green, format!("Host LAN :{}", srv.port))
                 } else if is_zibelan {
                     (p.accent_secondary, "Red [Zibelan Público]".to_string())
                 } else {
@@ -2190,7 +2255,7 @@ impl LauncherApp {
                 ui.label(RichText::new(net_txt).size(11.5).color(net_col));
             });
 
-            if !(has_online_motor && has_pack && has_world) {
+            if invalid_stub || (is_zibelan && !(has_online_motor && has_pack && has_world)) {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if action_pill_button(ui, "Descargar Todo Online Oficial (Motor64 + DLLs + Pack)", true, p).clicked() {
@@ -2201,9 +2266,13 @@ impl LauncherApp {
                         );
                     }
                     ui.label(
-                        RichText::new("Sin internet: usa Host LAN para pasarlos del otro PC o Importador → Motor .exe.")
-                            .size(11.0)
-                            .color(p.text_muted),
+                        RichText::new(if invalid_stub {
+                            "Aviso: bin/gm8emulator-online.exe contenía el launcher GUI externo. Reemplázalo con un clic."
+                        } else {
+                            "Requerido solo para servidor público Zibelan (para LAN con tu pareja no necesitas descargarlo)."
+                        })
+                        .size(11.0)
+                        .color(if invalid_stub { p.accent_red } else { p.text_muted }),
                     );
                 });
             }
@@ -2262,7 +2331,7 @@ impl LauncherApp {
                 ui,
                 &mut self.config.online.enabled,
                 "Activar modo Online / LAN al iniciar el juego",
-                Some("Escribe reloaded-online.json automáticamente en /game y usa gm8emulator-online.exe"),
+                Some("Offline/LAN usa gm8emulator directo • Zibelan usa motor64 + pack (cero launchers externos)"),
                 p,
             ) {
                 changed = true;
@@ -2640,7 +2709,7 @@ impl LauncherApp {
                     .strong(),
             );
             ui.label(
-                RichText::new("Incluye: Motor Online64 (build 20261202) + DLLs ANGLE SHA-256, Relay LAN 100% ROZ/Zibelan, sync P2P sin internet, Pre-Vuelo 5 checks, perfiles 1-Click, Importador .exe y logs en vivo.")
+                RichText::new("Incluye: Bloqueo estricto contra launchers GUI externos, LAN directo con auto-host + verificación TCP, Online Público con motor64 SHA-256 y modo Offline directo.")
                     .size(11.5)
                     .color(p.text_secondary),
             );

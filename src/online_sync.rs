@@ -2,11 +2,13 @@
 //! y sincronizar los archivos del modo Online (`online.paquete`, `musica.sf2`, `data/text/mundo.txt`)
 //! desde `reloadedonline.duckdns.org` exclusivamente bajo acción del usuario.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::SystemTime;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -210,8 +212,76 @@ pub fn open_lan_firewall_ports(_tcp_port: u16, _udp_port: u16) -> Result<String,
     Ok("No requerido fuera de Windows.".to_string())
 }
 
-/// Importa manualmente un motor `.exe` (ej. `Pokemon-Reloaded-Online-motor-windows-64.exe` o lanzador online)
-/// hacia `bin/gm8emulator-online.exe`, copiando también DLLs ANGLE adyacentes si están junto al `.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineBinaryKind {
+    OfficialOnlineMotor,
+    CleanroomMotor,
+    ExternalLauncherGui,
+    MissingOrInvalid,
+}
+
+type BinCacheKey = (PathBuf, u64, Option<SystemTime>);
+
+fn engine_kind_cache() -> &'static Mutex<HashMap<BinCacheKey, EngineBinaryKind>> {
+    static CACHE: OnceLock<Mutex<HashMap<BinCacheKey, EngineBinaryKind>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Inspecciona un `.exe` (con caché por tamaño y mtime) para distinguir motores OpenGMK directos
+/// (`gm8emulator`) de lanzadores GUI externos (`Pokemon-Reloaded-Online-Launcher` / WebView2).
+pub fn inspect_engine_binary(path: &Path) -> EngineBinaryKind {
+    let Ok(meta) = fs::metadata(path) else {
+        return EngineBinaryKind::MissingOrInvalid;
+    };
+    if !meta.is_file() {
+        return EngineBinaryKind::MissingOrInvalid;
+    }
+    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Ok(cache) = engine_kind_cache().lock() {
+        if let Some(&kind) = cache.get(&key) {
+            return kind;
+        }
+    }
+
+    let kind = match fs::read(path) {
+        Ok(bytes) => {
+            let is_launcher_gui = contains_bytes(&bytes, b"WebView2Loader")
+                || contains_bytes(&bytes, b"pokemon-reloaded-online-updater")
+                || contains_bytes(&bytes, b"Lanzador de Pokemon Reloaded Online")
+                || contains_bytes(
+                    &bytes,
+                    b"L\x00a\x00n\x00z\x00a\x00d\x00o\x00r\x00 \x00d\x00e\x00 \x00P\x00o\x00k\x00e\x00m\x00o\x00n",
+                );
+            if is_launcher_gui {
+                EngineBinaryKind::ExternalLauncherGui
+            } else if !contains_bytes(&bytes, b"gm8emulator") {
+                EngineBinaryKind::MissingOrInvalid
+            } else if contains_bytes(&bytes, b"RELOADED_PAQUETE")
+                || contains_bytes(&bytes, b"paquete_online.rs")
+            {
+                EngineBinaryKind::OfficialOnlineMotor
+            } else {
+                EngineBinaryKind::CleanroomMotor
+            }
+        }
+        Err(_) => EngineBinaryKind::MissingOrInvalid,
+    };
+
+    if let Ok(mut cache) = engine_kind_cache().lock() {
+        if cache.len() > 32 {
+            cache.clear();
+        }
+        cache.insert(key, kind);
+    }
+    kind
+}
+
+/// Importa manualmente un motor `.exe` directo (`Pokemon-Reloaded-Online-motor-windows-64.exe`),
+/// bloqueando lanzadores GUI externos (`Pokemon-Reloaded-Online-Launcher-*.exe`).
 pub fn import_online_engine_exe(src: &Path, runner_path: &Path) -> Result<String, String> {
     if !src.is_file() {
         return Err(format!("No existe el archivo: {:?}", src));
@@ -223,6 +293,16 @@ pub fn import_online_engine_exe(src: &Path, runner_path: &Path) -> Result<String
         .unwrap_or_default();
     if ext != "exe" {
         return Err("Selecciona un archivo ejecutable .exe válido.".to_string());
+    }
+
+    match inspect_engine_binary(src) {
+        EngineBinaryKind::ExternalLauncherGui => {
+            return Err("EXTERNAL_LAUNCHER_GUI: Ese .exe es el lanzador externo de Pokemon Reloaded Online, no el motor del juego.".to_string());
+        }
+        EngineBinaryKind::MissingOrInvalid => {
+            return Err("El archivo .exe seleccionado no contiene el motor OpenGMK (gm8emulator).".to_string());
+        }
+        EngineBinaryKind::OfficialOnlineMotor | EngineBinaryKind::CleanroomMotor => {}
     }
 
     let bin_dir = resolve_bin_dir(runner_path);
@@ -249,7 +329,7 @@ pub fn import_online_engine_exe(src: &Path, runner_path: &Path) -> Result<String
     }
 
     Ok(format!(
-        "Motor Online instalado en {:?} ({:.1} MB, {} DLLs adjuntas).",
+        "Motor Online directo instalado en {:?} ({:.1} MB, {} DLLs adjuntas).",
         dest,
         bytes.len() as f64 / (1024.0 * 1024.0),
         copied_dlls
@@ -312,14 +392,23 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
 
         let src_exe = src_dir.join("Pokemon-Reloaded-Online-motor-windows-64.exe");
-        fs::write(&src_exe, b"MZ_FAKE_MOTOR64").unwrap();
+        fs::write(&src_exe, b"MZ...gm8emulator...RELOADED_PAQUETE").unwrap();
         fs::write(src_dir.join("libEGL.dll"), b"FAKE_EGL").unwrap();
 
         let runner_cfg = bin_dir.join("gm8emulator.exe");
         let msg = import_online_engine_exe(&src_exe, &runner_cfg).unwrap();
         assert!(msg.contains("1 DLLs"));
-        assert_eq!(fs::read(bin_dir.join("gm8emulator-online.exe")).unwrap(), b"MZ_FAKE_MOTOR64");
+        assert_eq!(
+            inspect_engine_binary(&bin_dir.join("gm8emulator-online.exe")),
+            EngineBinaryKind::OfficialOnlineMotor
+        );
         assert_eq!(fs::read(bin_dir.join("libEGL.dll")).unwrap(), b"FAKE_EGL");
+
+        // Bloquear importación si alguien pasa el lanzador externo GUI en lugar del motor
+        let bad_launcher = src_dir.join("Pokemon-Reloaded-Online-Launcher-1.6.0.exe");
+        fs::write(&bad_launcher, b"MZ...WebView2Loader...Lanzador de Pokemon Reloaded Online").unwrap();
+        let err = import_online_engine_exe(&bad_launcher, &runner_cfg).unwrap_err();
+        assert!(err.starts_with("EXTERNAL_LAUNCHER_GUI:"));
 
         let _ = fs::remove_dir_all(&base);
     }

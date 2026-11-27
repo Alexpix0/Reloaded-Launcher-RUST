@@ -2,7 +2,7 @@
 
 ## 1. Identidad y Stack Exacto
 - **Stack:** Rust 2021 (`stable-x86_64-pc-windows-gnu`, `rustc 1.100`, `eframe`/`egui 0.29` con `glow`, `w64devkit` GCC 13.2) nativo para Windows 10 y 11 (64 bits).
-- **Propósito:** Lanzador nativo v0.8.0, supervisor desacoplado (`CREATE_NO_WINDOW`), System Tray Win32 (`^`), gestor de partidas atómicas con restauración y retención, estadísticas de sesiones, detector/mapeador de mandos (`gilrs` + `controls.conf`), importador `.zip`/`.7z`/`.exe` asíncrono, auto-actualizador GitHub Releases, Mini-Servidor Relay LAN Wi-Fi/Hotspot compatible 100% ROZ (`lan_server.rs`), sincronizador Online SHA-256 + motor `gm8emulator-online.exe` (`online_sync.rs`) sobre OpenGMK.
+- **Propósito:** Lanzador nativo v0.9.0, supervisor desacoplado (`CREATE_NO_WINDOW`), System Tray Win32 (`^`), gestor de partidas atómicas con restauración y retención, estadísticas de sesiones, detector/mapeador de mandos (`gilrs` + `controls.conf`), importador `.zip`/`.7z`/`.exe` asíncrono con bloqueo anti-launcher GUI, auto-actualizador GitHub Releases, Relay LAN Wi-Fi/Hotspot compatible 100% ROZ (`lan_server.rs`), sincronizador Online SHA-256 + verificación íntegra pre-vuelo (`runner.rs`) sobre OpenGMK.
 
 ## 2. Mapa de Arquitectura
 - `src/`:
