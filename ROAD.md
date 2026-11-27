@@ -49,7 +49,8 @@ flowchart LR
    - **Selección libre de tecla propia (`v1.1.1`)**: tanto la tecla del **Menú In-Game** (`F11` por defecto / `Ctrl+Shift+M` / `Select+Start`) como la tecla **Turbo Directo** (`F8` por defecto) permiten elegir **cualquier tecla** desde el Launcher (`A..Z`, `0..9`, `F1..F12`, `Tab`, `Insert`, `Delete`, `Home`, etc.).
    - Speedhack nativo (`x0.5 | x1 | x2 | x4 | x8 | x10 | personalizado ±0.5x hasta x20`) con bloqueo automático en `x1.0` dentro de **Zibelan Público**, cambio en vivo de FPS/Shaders, overlay `FPS + ms` y respaldo rápido de `.sav`.
    - **Endurecimiento Integral & Auditoría Técnica (`v1.1.1`)**: streaming WinHTTP C sin truncado (`winopt_http_download_to_file`), Sync Online 100% Rust con verificación SHA-256, `AppPaths` portable/`%LOCALAPPDATA%`, instancia única Win32, guardias RAII/backups `.bak` atómicos, cachés UI con TTL + debounce, calibración unipolar/bipolar de gatillos `LT/RT`, logger rotativo (`logs/launcher.log`), relay LAN acotado y `275/275` tests offline aprobados.
-
+   - **Hotfix OpenGMK (`v1.1.2`)**: renderizado nítido `1.0x` con fuente Arimo integrada y paleta BGR real en el Menú Rápido in-game, y soporte nativo completo de **Pantalla Completa (`F4` / `Alt+Enter` / `window_set_fullscreen` / `action_fullscreen`)** preservando tamaño y estado maximizado de ventana.
+6 
 ---
 
 ## Fase 4 (`v1.2.0`) — Lobby LAN Visual, Ping/Jitter y Control Total de Red *(SIGUIENTE — Ideas 14–18)*
