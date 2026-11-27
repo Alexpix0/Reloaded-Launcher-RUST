@@ -68,24 +68,45 @@ impl ServerShared {
     }
 
     fn send_line_to(&self, target_id: u64, line: &str) {
+        let mut dropped_room = None;
         if let Ok(mut peers) = self.peers.lock() {
             if let Some(peer) = peers.get_mut(&target_id) {
-                let _ = peer.stream.write_all(line.as_bytes());
-                let _ = peer.stream.write_all(b"\n");
-                let _ = peer.stream.flush();
+                let ok = peer.stream.write_all(line.as_bytes()).is_ok()
+                    && peer.stream.write_all(b"\n").is_ok()
+                    && peer.stream.flush().is_ok();
+                if !ok {
+                    if let Some(dead) = peers.remove(&target_id) {
+                        dropped_room = Some((dead.id, dead.room));
+                    }
+                }
             }
+        }
+        if let Some((dead_id, room)) = dropped_room {
+            self.push_log(format!("Cliente #{} desconectado por corte de red.", dead_id));
+            self.broadcast_room(&room, dead_id, &format!("WDEL {}", dead_id));
         }
     }
 
     fn broadcast_room(&self, room: &str, exclude_id: u64, line: &str) {
+        let mut dead: Vec<(u64, String)> = Vec::new();
         if let Ok(mut peers) = self.peers.lock() {
             for (&id, peer) in peers.iter_mut() {
                 if id != exclude_id && peer.room == room {
-                    let _ = peer.stream.write_all(line.as_bytes());
-                    let _ = peer.stream.write_all(b"\n");
-                    let _ = peer.stream.flush();
+                    let ok = peer.stream.write_all(line.as_bytes()).is_ok()
+                        && peer.stream.write_all(b"\n").is_ok()
+                        && peer.stream.flush().is_ok();
+                    if !ok {
+                        dead.push((id, peer.room.clone()));
+                    }
                 }
             }
+            for (dead_id, _) in &dead {
+                peers.remove(dead_id);
+            }
+        }
+        for (dead_id, dead_room) in dead {
+            self.push_log(format!("Cliente #{} limpiado tras micro-corte LAN.", dead_id));
+            self.broadcast_room(&dead_room, dead_id, &format!("WDEL {}", dead_id));
         }
     }
 }
@@ -932,5 +953,62 @@ mod tests {
         assert_eq!(fs::read(client_bin.join("libEGL.dll")).unwrap(), b"FAKE_EGL");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lan_relay_wsync_resends_existing_peer_positions() {
+        let srv = LanServerHandle::start(0, "wifi".to_string(), "Alex".to_string(), None, None, false)
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{}", srv.port).parse().unwrap();
+
+        let mut c1 = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut r1 = BufReader::new(c1.try_clone().unwrap());
+        c1.write_all(&ClientCommand::Join { name: b"Alex".to_vec() }.encode().unwrap())
+            .unwrap();
+        let mut line = String::new();
+        r1.read_line(&mut line).unwrap();
+        assert_eq!(parse_server_line(line.trim_end().as_bytes()).unwrap(), Some(ServerEvent::Ok { id: 1 }));
+
+        c1.write_all(
+            &ClientCommand::Position(SelfPosition {
+                room: 18,
+                x: 64,
+                y: 96,
+                state: StateBlob::parse(b"-").unwrap(),
+            })
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Cliente 2 entra después y solicita WSYNC (re-sync tras micro-corte o cambio de mapa)
+        let mut c2 = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut r2 = BufReader::new(c2.try_clone().unwrap());
+        c2.write_all(&ClientCommand::Join { name: b"Novia".to_vec() }.encode().unwrap())
+            .unwrap();
+        let mut ack2 = String::new();
+        r2.read_line(&mut ack2).unwrap();
+        assert_eq!(parse_server_line(ack2.trim_end().as_bytes()).unwrap(), Some(ServerEvent::Ok { id: 2 }));
+
+        // Posición enviada al entrar
+        let mut wp1 = String::new();
+        r2.read_line(&mut wp1).unwrap();
+        assert!(matches!(parse_server_line(wp1.trim_end().as_bytes()).unwrap(), Some(ServerEvent::Position(_))));
+
+        // Re-solicitar con WSYNC devuelve la posición vigente
+        c2.write_all(&ClientCommand::Sync.encode().unwrap()).unwrap();
+        let mut wp2 = String::new();
+        r2.read_line(&mut wp2).unwrap();
+        match parse_server_line(wp2.trim_end().as_bytes()).unwrap() {
+            Some(ServerEvent::Position(pos)) => {
+                assert_eq!(pos.id, 1);
+                assert_eq!(pos.room, 18);
+                assert_eq!(pos.x, 64);
+                assert_eq!(pos.y, 96);
+            }
+            other => panic!("WSYNC no devolvió WP esperado: {:?}", other),
+        }
     }
 }

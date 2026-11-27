@@ -2286,7 +2286,7 @@ version = "0.1.0"
 
 [[package]]
 name = "reloaded-launcher"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "crc32fast",
  "eframe",

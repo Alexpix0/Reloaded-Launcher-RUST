@@ -1,5 +1,5 @@
 use crate::cache::AssetCache;
-use crate::config::{FpsMode, LauncherConfig, ProcessPriority, ThemePreset};
+use crate::config::{FpsMode, LauncherConfig, ProcessPriority, RendererBackend, ThemePreset};
 use crate::controls::{self, ControlBinding, GamepadMonitor, VALID_TARGET_KEYS};
 use crate::importer::{GameImporter, ImportProgress};
 use crate::lan_server::{self, DiscoveredLanRoom, LanServerHandle, LocalIpEntry, DEFAULT_LAN_PORT};
@@ -1962,7 +1962,7 @@ impl LauncherApp {
             });
 
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Prioridad en Windows:").size(12.0).color(p.text_secondary));
                 if action_pill_button(ui, "Normal", self.config.process_priority == ProcessPriority::Normal, p).clicked() {
                     self.config.process_priority = ProcessPriority::Normal;
@@ -1971,6 +1971,61 @@ impl LauncherApp {
                     self.config.process_priority = ProcessPriority::AboveNormal;
                 }
             });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Motor Gráfico:").size(12.0).color(p.text_secondary));
+                for backend in RendererBackend::ALL {
+                    if action_pill_button(ui, backend.label(), self.config.renderer_backend == backend, p).clicked() {
+                        self.config.renderer_backend = backend;
+                        let _ = self.config.save();
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            animated_toggle(
+                ui,
+                &mut self.config.soundfont_enabled,
+                "Audio MIDI mejorado (musica.sf2 oficial)",
+                Some("Inyecta musica.sf2 o SoundFont .sf2 personalizado vía OPENGMK_SOUNDFONT en todos los modos"),
+                p,
+            );
+            if self.config.soundfont_enabled {
+                ui.horizontal_wrapped(|ui| {
+                    let sf_txt = if let Some(ref custom) = self.config.custom_soundfont {
+                        format!(
+                            "SoundFont activo: {}",
+                            custom.file_name().and_then(|n| n.to_str()).unwrap_or("personalizado.sf2")
+                        )
+                    } else {
+                        let gdir = if self.config.game_path.is_file() {
+                            self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new("."))
+                        } else {
+                            self.config.game_path.as_path()
+                        };
+                        if gdir.join("musica.sf2").is_file() {
+                            "SoundFont activo: game/musica.sf2 (Oficial)".to_string()
+                        } else {
+                            "Falta musica.sf2 (descárgalo en Online & LAN o elige un .sf2)".to_string()
+                        }
+                    };
+                    ui.label(RichText::new(sf_txt).size(11.5).color(p.text_muted));
+                    if action_pill_button(ui, "Elegir .sf2...", false, p).clicked() {
+                        if let Some(sf) = rfd::FileDialog::new().add_filter("SoundFont (.sf2)", &["sf2"]).pick_file() {
+                            self.config.custom_soundfont = Some(sf);
+                            let _ = self.config.save();
+                            self.notify("SoundFont .sf2 personalizado asignado.", false);
+                        }
+                    }
+                    if self.config.custom_soundfont.is_some()
+                        && action_pill_button(ui, "Usar oficial", false, p).clicked()
+                    {
+                        self.config.custom_soundfont = None;
+                        let _ = self.config.save();
+                    }
+                });
+            }
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -2709,7 +2764,7 @@ impl LauncherApp {
                     .strong(),
             );
             ui.label(
-                RichText::new("Incluye: Bloqueo estricto contra launchers GUI externos, LAN directo con auto-host + verificación TCP, Online Público con motor64 SHA-256 y modo Offline directo.")
+                RichText::new("Incluye: Auto-conexión LAN directa al cargar .sav (sin pasar por menú Zibelan), etiquetas LAN propias in-game, selector gráfico ANGLE/DX12/Vulkan/OpenGL, SoundFont musica.sf2 universal y reconexión ante micro-cortes Wi-Fi.")
                     .size(11.5)
                     .color(p.text_secondary),
             );

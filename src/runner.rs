@@ -329,9 +329,28 @@ impl EngineSupervisor {
         } else {
             config.game_path.as_path()
         };
-        let sf2 = game_dir.join("musica.sf2");
-        if sf2.is_file() {
-            cmd.env("OPENGMK_SOUNDFONT", &sf2);
+
+        // Audio SoundFont oficial (musica.sf2 o personalizado) disponible en Offline, LAN y Online
+        if config.soundfont_enabled {
+            let custom_sf = config.custom_soundfont.as_ref().filter(|p| p.is_file()).cloned();
+            let default_sf = game_dir.join("musica.sf2");
+            let chosen_sf = custom_sf.or_else(|| default_sf.is_file().then_some(default_sf));
+            if let Some(sf2) = chosen_sf {
+                cmd.env("OPENGMK_SOUNDFONT", sf2);
+            }
+        } else {
+            cmd.env_remove("OPENGMK_SOUNDFONT");
+        }
+
+        // Backend gráfico unificado (aprovecha DLLs ANGLE en bin/ o DX12/Vulkan/OpenGL)
+        let (rend, wgpu_backend) = config.renderer_backend.env_pair();
+        if std::env::var_os("OPENGMK_RENDERER").is_none() {
+            cmd.env("OPENGMK_RENDERER", rend);
+        }
+        if let Some(wb) = wgpu_backend {
+            if std::env::var_os("OPENGMK_WGPU_BACKEND").is_none() {
+                cmd.env("OPENGMK_WGPU_BACKEND", wb);
+            }
         }
 
         // Solo el modo Zibelan Público inyecta RELOADED_PAQUETE al motor64 oficial;
@@ -340,9 +359,6 @@ impl EngineSupervisor {
             let paquete = game_dir.join("online.paquete");
             if paquete.is_file() {
                 cmd.env("RELOADED_PAQUETE", &paquete);
-            }
-            if std::env::var_os("OPENGMK_RENDERER").is_none() {
-                cmd.env("OPENGMK_RENDERER", "auto");
             }
         } else {
             cmd.env_remove("RELOADED_PAQUETE");

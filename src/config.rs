@@ -90,6 +90,51 @@ impl Default for ProcessPriority {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RendererBackend {
+    Auto,
+    Angle,
+    Dx12,
+    Vulkan,
+    OpenGl,
+}
+
+impl Default for RendererBackend {
+    fn default() -> Self {
+        RendererBackend::Auto
+    }
+}
+
+impl RendererBackend {
+    pub const ALL: [RendererBackend; 5] = [
+        RendererBackend::Auto,
+        RendererBackend::Angle,
+        RendererBackend::Dx12,
+        RendererBackend::Vulkan,
+        RendererBackend::OpenGl,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RendererBackend::Auto => "Auto (Rec.)",
+            RendererBackend::Angle => "ANGLE D3D11",
+            RendererBackend::Dx12 => "DX12 WGPU",
+            RendererBackend::Vulkan => "Vulkan WGPU",
+            RendererBackend::OpenGl => "OpenGL",
+        }
+    }
+
+    pub fn env_pair(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            RendererBackend::Auto => ("auto", None),
+            RendererBackend::Angle => ("angle", None),
+            RendererBackend::Dx12 => ("wgpu", Some("dx12")),
+            RendererBackend::Vulkan => ("wgpu", Some("vulkan")),
+            RendererBackend::OpenGl => ("opengl", None),
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -267,6 +312,12 @@ pub struct LauncherConfig {
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default)]
+    pub renderer_backend: RendererBackend,
+    #[serde(default = "default_true")]
+    pub soundfont_enabled: bool,
+    #[serde(default)]
+    pub custom_soundfont: Option<PathBuf>,
+    #[serde(default)]
     pub online: OnlineEngineConfig,
 }
 
@@ -297,6 +348,9 @@ impl Default for LauncherConfig {
             window_size: default_window_size(),
             last_tab: 0,
             minimize_to_tray: true,
+            renderer_backend: RendererBackend::default(),
+            soundfont_enabled: true,
+            custom_soundfont: None,
             online: OnlineEngineConfig::default(),
         }
     }
