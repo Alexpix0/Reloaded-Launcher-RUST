@@ -3,8 +3,64 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Guardia RAII que elimina un archivo temporal si ocurre error o panic antes de confirmar `rename`.
+pub struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+pub fn unique_temp_path_for(target: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("data.tmp");
+    target.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, seq))
+}
+
+pub fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    let delays_ms = [15u64, 25, 40];
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < delays_ms.len()
+                    && (e.kind() == io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(5)
+                        || e.raw_os_error() == Some(32)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SaveFileInfo {
@@ -26,7 +82,7 @@ pub struct BackupFileInfo {
     pub digest_hex: String,
 }
 
-/// Escritura atómica segura (archivo temporal hermano + sync + rename)
+/// Escritura atómica segura (archivo temporal único PID+seq + guard RAII + sync + rename con reintentos)
 pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -34,25 +90,40 @@ pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
         }
     }
 
-    let ts = Timestamp::now().0;
-    let file_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("data.tmp");
-    let tmp_path = target.with_file_name(format!(".{}.{}.tmp", file_name, ts));
+    let tmp_path = unique_temp_path_for(target);
+    let mut guard = TempFileGuard::new(tmp_path.clone());
 
     {
         let mut f = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .open(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
 
-    fs::rename(&tmp_path, target)?;
+    rename_with_retry(&tmp_path, target)?;
+    guard.defuse();
     Ok(())
+}
+
+/// Extrae el número de ranura (`1..=10`) desde el prefijo oficial (`Partida`, `Save`, `reloaded`).
+pub fn infer_slot_from_stem(stem: &str) -> Option<u16> {
+    let lower = stem.trim().to_ascii_lowercase();
+    for prefix in ["partida", "reloaded", "save"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let trimmed = rest.trim_start_matches(|c: char| c == '_' || c == '-' || c == ' ');
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(slot) = digits.parse::<u16>() {
+                    if (1..=10).contains(&slot) {
+                        return Some(slot);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub struct SaveManager;
@@ -143,12 +214,7 @@ impl SaveManager {
                 .next()
                 .unwrap_or(&file_name)
                 .to_string();
-            let inferred_slot = stem_key
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u16>()
-                .ok();
+            let inferred_slot = infer_slot_from_stem(&stem_key);
 
             if let Ok(meta) = entry.metadata() {
                 let bytes = fs::read(&path).unwrap_or_default();
@@ -188,8 +254,16 @@ impl SaveManager {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("partida");
-        let backup_name = format!("{}_backup_{}.bak", file_stem, now);
-        let backup_path = backups_dir.join(backup_name);
+        let mut backup_path = backups_dir.join(format!("{}_backup_{}.bak", file_stem, now));
+        if backup_path.exists() {
+            for idx in 1u32..=999 {
+                let cand = backups_dir.join(format!("{}_backup_{}_{}.bak", file_stem, now, idx));
+                if !cand.exists() {
+                    backup_path = cand;
+                    break;
+                }
+            }
+        }
 
         atomic_write_file(&backup_path, &save_bytes)?;
         Ok(backup_path)
@@ -297,8 +371,15 @@ impl SaveManager {
         backups_dir: &Path,
         out_zip: &Path,
     ) -> io::Result<usize> {
+        if let Some(parent) = out_zip.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let saves = Self::scan_saves(game_dir);
-        let file = fs::File::create(out_zip)?;
+        let tmp_zip = unique_temp_path_for(out_zip);
+        let mut guard = TempFileGuard::new(tmp_zip.clone());
+        let file = fs::File::create(&tmp_zip)?;
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let mut count = 0usize;
@@ -312,10 +393,12 @@ impl SaveManager {
             }
         }
 
-        for extra in ["launcher_config.json", "launcher_stats.json"] {
-            let p = Path::new(extra);
+        for (extra, p) in [
+            ("launcher_config.json", crate::paths::AppPaths::get().config_file()),
+            ("launcher_stats.json", crate::paths::AppPaths::get().stats_file()),
+        ] {
             if p.is_file() {
-                if let Ok(bytes) = fs::read(p) {
+                if let Ok(bytes) = fs::read(&p) {
                     zip.start_file(extra, options)?;
                     zip.write_all(&bytes)?;
                     count += 1;
@@ -333,7 +416,11 @@ impl SaveManager {
             }
         }
 
-        zip.finish()?;
+        let finished_file = zip.finish()?;
+        finished_file.sync_all()?;
+        drop(finished_file);
+        rename_with_retry(&tmp_zip, out_zip)?;
+        guard.defuse();
         Ok(count)
     }
 }
@@ -368,6 +455,35 @@ mod tests {
         assert!(bk1.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strict_slot_inference_and_temp_guard_work() {
+        assert_eq!(infer_slot_from_stem("Partida3_backup_1700000"), Some(3));
+        assert_eq!(infer_slot_from_stem("save10_backup"), Some(10));
+        assert_eq!(infer_slot_from_stem("backup_1700000"), None);
+        assert_eq!(infer_slot_from_stem("nota999"), None);
+
+        let dir = std::env::temp_dir().join(format!("reloaded_guard_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tmp = dir.join("orphaned.tmp");
+        fs::write(&tmp, b"partial").unwrap();
+        {
+            let _g = TempFileGuard::new(tmp.clone());
+        }
+        assert!(!tmp.exists(), "TempFileGuard debe limpiar temporales huérfanos en Drop");
+
+        let sav = dir.join("Partida2.sav");
+        let bdir = dir.join("bk");
+        fs::write(&sav, b"DATA").unwrap();
+        let b1 = SaveManager::create_automatic_backup(&sav, &bdir).unwrap();
+        let b2 = SaveManager::create_automatic_backup(&sav, &bdir).unwrap();
+        assert_ne!(b1, b2, "Dos backups en el mismo segundo no deben colisionar");
+        assert!(b1.is_file() && b2.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::SystemTime;
@@ -123,66 +124,159 @@ pub fn online_engine_path(runner_path: &Path) -> PathBuf {
     resolve_bin_dir(runner_path).join("gm8emulator-online.exe")
 }
 
+static PACK_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct SyncInFlightGuard;
+impl Drop for SyncInFlightGuard {
+    fn drop(&mut self) {
+        PACK_SYNC_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    Some(reloaded_cleanroom::save::digest_bytes(&bytes).to_string())
+}
+
+fn download_verified_item(
+    item: &serde_json::Value,
+    dest: &Path,
+) -> Result<(), String> {
+    let Some(raw_url) = item.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let expected_sha = item
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if dest.is_file() {
+        if let Some(ref exp) = expected_sha {
+            if sha256_file_hex(dest).as_deref() == Some(exp.as_str()) {
+                return Ok(());
+            }
+        }
+    }
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("No se pudo crear {:?}: {}", parent, e))?;
+    }
+
+    let full_url = if raw_url.starts_with("https://") || raw_url.starts_with("http://") {
+        raw_url.to_string()
+    } else if raw_url.starts_with('/') {
+        format!("{}{}", ONLINE_SITE, raw_url)
+    } else {
+        format!("{}/{}", ONLINE_SITE, raw_url)
+    };
+
+    let _ = crate::win_opt::parse_https_url(&full_url)?;
+    let tmp = crate::saves::unique_temp_path_for(dest);
+    let mut guard = crate::saves::TempFileGuard::new(tmp.clone());
+
+    crate::win_opt::http_download_to_file(&full_url, &tmp, 128 * 1024 * 1024, None)?;
+
+    if let Some(ref exp) = expected_sha {
+        let got = sha256_file_hex(&tmp)
+            .ok_or_else(|| format!("No se pudo leer descarga temporal para {:?}", dest))?;
+        if got != *exp {
+            return Err(format!(
+                "SHA-256 inválido en {} (esperado {}..., recibido {}...)",
+                dest.file_name().and_then(|n| n.to_str()).unwrap_or("archivo"),
+                &exp[..exp.len().min(12)],
+                &got[..got.len().min(12)]
+            ));
+        }
+    }
+
+    crate::saves::rename_with_retry(&tmp, dest)
+        .map_err(|e| format!("Error moviendo {:?}: {}", dest, e))?;
+    guard.defuse();
+    Ok(())
+}
+
 /// Descarga y verifica por SHA-256 `online.paquete`, `musica.sf2`, `mundo.txt`,
-/// `gm8emulator-online.exe` (`motor64`) y las DLLs ANGLE requeridas desde `/api/pc/latest`.
+/// `gm8emulator-online.exe` (`motor64`) y las DLLs ANGLE requeridas desde `/api/pc/latest`
+/// en Rust nativo con WinHTTP streaming (cero scripts PowerShell).
 pub fn sync_online_pack_to_game(
     game_path: PathBuf,
     bin_dir: PathBuf,
     state: Arc<Mutex<OnlinePackSyncState>>,
 ) {
+    if PACK_SYNC_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
     if let Ok(mut g) = state.lock() {
         *g = OnlinePackSyncState::Syncing(
             "Consultando /api/pc/latest (pack + motor online + DLLs)...".to_string(),
         );
     }
     thread::spawn(move || {
-        let game_dir = if game_path.is_file() {
-            game_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+        let _guard = SyncInFlightGuard;
+        let resolved_game = crate::paths::AppPaths::get().resolve_install(&game_path);
+        let game_dir = if resolved_game.is_file() {
+            resolved_game.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
         } else {
-            game_path
+            resolved_game
         };
+        let resolved_bin = crate::paths::AppPaths::get().resolve_install(&bin_dir);
+        let txt_dir = game_dir.join("data").join("text");
 
-        let script = format!(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-            $json = (Invoke-WebRequest -Uri '{site}/api/pc/latest' -UseBasicParsing -TimeoutSec 20).Content; \
-            $obj = $json | ConvertFrom-Json; \
-            $iny = $obj.inyectado; \
-            if (-not $iny) {{ throw 'El manifiesto no incluye bloque inyectado.' }}; \
-            $dir = '{dir}'; \
-            $txtDir = Join-Path $dir 'data\\text'; \
-            $binDir = '{bin}'; \
-            New-Item -ItemType Directory -Path $dir, $txtDir, $binDir -Force | Out-Null; \
-            $dl = {{ param($item, $dest) \
-                if (-not $item -or -not $item.url) {{ return }}; \
-                if ((Test-Path $dest) -and $item.sha256) {{ \
-                    $cur = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLower(); \
-                    if ($cur -eq $item.sha256.ToLower()) {{ return }} \
-                }}; \
-                $u = if ($item.url -match '^https?://') {{ $item.url }} else {{ '{site}' + $item.url }}; \
-                $tmp = $dest + '.tmp'; \
-                Invoke-WebRequest -Uri $u -OutFile $tmp -UseBasicParsing -TimeoutSec 180; \
-                if ($item.sha256) {{ \
-                    $h = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower(); \
-                    if ($h -ne $item.sha256.ToLower()) {{ Remove-Item $tmp -Force; throw ('SHA256 inválido en ' + $dest) }} \
-                }}; \
-                Move-Item $tmp $dest -Force \
-            }}; \
-            & $dl $iny.paquete (Join-Path $dir 'online.paquete'); \
-            & $dl $iny.musica (Join-Path $dir 'musica.sf2'); \
-            & $dl $iny.mundo (Join-Path $txtDir 'mundo.txt'); \
-            if ($iny.motor64) {{ & $dl $iny.motor64 (Join-Path $binDir 'gm8emulator-online.exe') }}; \
-            & $dl $iny.angle_egl (Join-Path $binDir 'libEGL.dll'); \
-            & $dl $iny.angle_gles (Join-Path $binDir 'libGLESv2.dll'); \
-            & $dl $iny.d3dcompiler (Join-Path $binDir 'd3dcompiler_47.dll'); \
-            & $dl $iny.angle_zlib (Join-Path $binDir 'libz.dll'); \
-            & $dl $iny.angle_win7 (Join-Path $binDir 'rosynch7.dll'); \
-            Write-Output ('Build ' + $iny.build + ' + Motor64 verificados')",
-            site = ONLINE_SITE,
-            dir = game_dir.to_string_lossy().replace('\'', "''"),
-            bin = bin_dir.to_string_lossy().replace('\'', "''")
-        );
+        let res: Result<String, String> = (|| {
+            let manifest_json = crate::win_opt::http_get_https(
+                "reloadedonline.duckdns.org",
+                443,
+                "/api/pc/latest",
+            )?;
+            let obj: serde_json::Value = serde_json::from_str(&manifest_json)
+                .map_err(|e| format!("Manifiesto JSON inválido: {}", e))?;
+            let iny = obj
+                .get("inyectado")
+                .ok_or_else(|| "El manifiesto no incluye bloque 'inyectado'.".to_string())?;
 
-        let next = match run_ps_hidden(&script) {
+            let targets: [(&str, PathBuf); 9] = [
+                ("paquete", game_dir.join("online.paquete")),
+                ("musica", game_dir.join("musica.sf2")),
+                ("mundo", txt_dir.join("mundo.txt")),
+                ("motor64", resolved_bin.join("gm8emulator-online.exe")),
+                ("angle_egl", resolved_bin.join("libEGL.dll")),
+                ("angle_gles", resolved_bin.join("libGLESv2.dll")),
+                ("d3dcompiler", resolved_bin.join("d3dcompiler_47.dll")),
+                ("angle_zlib", resolved_bin.join("libz.dll")),
+                ("angle_win7", resolved_bin.join("rosynch7.dll")),
+            ];
+
+            for (idx, (key, dest)) in targets.iter().enumerate() {
+                if let Some(item) = iny.get(key).filter(|v| !v.is_null()) {
+                    if let Ok(mut g) = state.lock() {
+                        *g = OnlinePackSyncState::Syncing(format!(
+                            "Sincronizando {}/{}: {}...",
+                            idx + 1,
+                            targets.len(),
+                            dest.file_name().and_then(|n| n.to_str()).unwrap_or(key)
+                        ));
+                    }
+                    download_verified_item(item, dest)?;
+                }
+            }
+
+            let build_str = iny
+                .get("build")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| "latest".to_string());
+            Ok(format!("Build {} + Motor64 verificados", build_str))
+        })();
+
+        let next = match res {
             Ok(msg) => OnlinePackSyncState::Done(format!("Online 100% listo ({}).", msg)),
             Err(e) => OnlinePackSyncState::Error(format!("Error sincronizando Online: {}", e)),
         };
@@ -235,8 +329,60 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Inspecciona un `.exe` (con caché por tamaño y mtime) para distinguir motores OpenGMK directos
-/// (`gm8emulator`) de lanzadores GUI externos (`Pokemon-Reloaded-Online-Launcher` / WebView2).
+fn scan_binary_markers(path: &Path) -> std::io::Result<EngineBinaryKind> {
+    use std::io::Read;
+    const CHUNK: usize = 64 * 1024;
+    const OVERLAP: usize = 48;
+    const UTF16_LAUNCHER: &[u8] =
+        b"L\x00a\x00n\x00z\x00a\x00d\x00o\x00r\x00 \x00d\x00e\x00 \x00P\x00o\x00k\x00e\x00m\x00o\x00n";
+
+    let mut file = fs::File::open(path)?;
+    let mut buf = vec![0u8; OVERLAP + CHUNK];
+    let mut tail_len = 0usize;
+    let mut has_gm8 = false;
+    let mut has_online = false;
+
+    loop {
+        let n = file.read(&mut buf[tail_len..tail_len + CHUNK])?;
+        if n == 0 {
+            break;
+        }
+        let total = tail_len + n;
+        let window = &buf[..total];
+        if contains_bytes(window, b"WebView2Loader")
+            || contains_bytes(window, b"pokemon-reloaded-online-updater")
+            || contains_bytes(window, b"Lanzador de Pokemon Reloaded Online")
+            || contains_bytes(window, UTF16_LAUNCHER)
+        {
+            return Ok(EngineBinaryKind::ExternalLauncherGui);
+        }
+        if !has_gm8 && contains_bytes(window, b"gm8emulator") {
+            has_gm8 = true;
+        }
+        if !has_online
+            && (contains_bytes(window, b"RELOADED_PAQUETE")
+                || contains_bytes(window, b"paquete_online.rs"))
+        {
+            has_online = true;
+        }
+        let keep = total.min(OVERLAP);
+        if keep > 0 {
+            buf.copy_within(total - keep..total, 0);
+        }
+        tail_len = keep;
+    }
+
+    Ok(if !has_gm8 {
+        EngineBinaryKind::MissingOrInvalid
+    } else if has_online {
+        EngineBinaryKind::OfficialOnlineMotor
+    } else {
+        EngineBinaryKind::CleanroomMotor
+    })
+}
+
+/// Inspecciona un `.exe` en bloques de 64 KB (con caché por tamaño y mtime) para distinguir
+/// motores OpenGMK directos (`gm8emulator`) de lanzadores GUI externos (`WebView2`).
 pub fn inspect_engine_binary(path: &Path) -> EngineBinaryKind {
     let Ok(meta) = fs::metadata(path) else {
         return EngineBinaryKind::MissingOrInvalid;
@@ -251,29 +397,7 @@ pub fn inspect_engine_binary(path: &Path) -> EngineBinaryKind {
         }
     }
 
-    let kind = match fs::read(path) {
-        Ok(bytes) => {
-            let is_launcher_gui = contains_bytes(&bytes, b"WebView2Loader")
-                || contains_bytes(&bytes, b"pokemon-reloaded-online-updater")
-                || contains_bytes(&bytes, b"Lanzador de Pokemon Reloaded Online")
-                || contains_bytes(
-                    &bytes,
-                    b"L\x00a\x00n\x00z\x00a\x00d\x00o\x00r\x00 \x00d\x00e\x00 \x00P\x00o\x00k\x00e\x00m\x00o\x00n",
-                );
-            if is_launcher_gui {
-                EngineBinaryKind::ExternalLauncherGui
-            } else if !contains_bytes(&bytes, b"gm8emulator") {
-                EngineBinaryKind::MissingOrInvalid
-            } else if contains_bytes(&bytes, b"RELOADED_PAQUETE")
-                || contains_bytes(&bytes, b"paquete_online.rs")
-            {
-                EngineBinaryKind::OfficialOnlineMotor
-            } else {
-                EngineBinaryKind::CleanroomMotor
-            }
-        }
-        Err(_) => EngineBinaryKind::MissingOrInvalid,
-    };
+    let kind = scan_binary_markers(path).unwrap_or(EngineBinaryKind::MissingOrInvalid);
 
     if let Ok(mut cache) = engine_kind_cache().lock() {
         if cache.len() > 32 {

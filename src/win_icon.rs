@@ -8,6 +8,8 @@ pub mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -93,8 +95,8 @@ pub mod imp {
 
     /// Extrae el icono del `.exe` del juego y espera hasta aplicar `WM_SETICON` a la ventana del PID.
     /// Devuelve el guard `ExtractedIcons` para mantener vivos los HICON mientras corre el juego.
-    pub fn apply_game_exe_icon(pid: u32, game_exe: &Path) -> Option<ExtractedIcons> {
-        if !game_exe.is_file() {
+    pub fn apply_game_exe_icon(pid: u32, game_exe: &Path, stop: Arc<AtomicBool>) -> Option<ExtractedIcons> {
+        if !game_exe.is_file() || stop.load(Ordering::Relaxed) {
             return None;
         }
 
@@ -125,15 +127,17 @@ pub mod imp {
             applied_count: 0,
         };
 
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             unsafe {
                 EnumWindows(enum_windows_cb, (&mut state as *mut EnumState) as Lparam);
             }
             if state.applied_count > 0 {
                 // Reaplicar una vez más tras 250ms por si ramen inicializa ventana secundaria
                 thread::sleep(Duration::from_millis(250));
-                unsafe {
-                    EnumWindows(enum_windows_cb, (&mut state as *mut EnumState) as Lparam);
+                if !stop.load(Ordering::Relaxed) {
+                    unsafe {
+                        EnumWindows(enum_windows_cb, (&mut state as *mut EnumState) as Lparam);
+                    }
                 }
                 break;
             }
@@ -147,8 +151,10 @@ pub mod imp {
 #[cfg(not(windows))]
 pub mod imp {
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     pub struct ExtractedIcons;
-    pub fn apply_game_exe_icon(_pid: u32, _game_exe: &Path) -> Option<ExtractedIcons> {
+    pub fn apply_game_exe_icon(_pid: u32, _game_exe: &Path, _stop: Arc<AtomicBool>) -> Option<ExtractedIcons> {
         None
     }
 }

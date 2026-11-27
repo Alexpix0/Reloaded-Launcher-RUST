@@ -1,6 +1,16 @@
 use crate::config::LauncherConfig;
+use crate::saves::atomic_write_file;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn write_if_changed(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == content {
+            return Ok(());
+        }
+    }
+    atomic_write_file(path, content)
+}
 
 #[derive(Debug, Clone)]
 pub struct CustomModInfo {
@@ -14,10 +24,11 @@ pub struct ModsManager;
 
 impl ModsManager {
     pub fn mods_root(game_path: &Path) -> PathBuf {
-        let game_dir = if game_path.is_file() {
-            game_path.parent().unwrap_or(Path::new("game"))
+        let resolved = crate::paths::AppPaths::get().resolve_install(game_path);
+        let game_dir = if resolved.is_file() {
+            resolved.parent().unwrap_or(Path::new("game")).to_path_buf()
         } else {
-            game_path
+            resolved
         };
         game_dir.join("mods")
     }
@@ -92,7 +103,7 @@ impl ModsManager {
         if !found {
             out_lines.push(target_val.to_string());
         }
-        fs::write(mod_ini_path, out_lines.join("\n") + "\n")
+        write_if_changed(mod_ini_path, (out_lines.join("\n") + "\n").as_bytes())
     }
 
     /// Sincroniza la configuración de shaders y mods con el sistema nativo de OpenGMK (`game/mods/`)
@@ -106,27 +117,27 @@ impl ModsManager {
         let any_mod_enabled = config.crt_enabled || config.gb_enabled || custom_active;
 
         if any_mod_enabled {
-            fs::write(mods_dir.join("enabled.flag"), "")?;
+            write_if_changed(&mods_dir.join("enabled.flag"), b"")?;
             let _ = fs::remove_file(mods_dir.join("disabled.flag"));
         } else {
-            fs::write(mods_dir.join("disabled.flag"), "")?;
+            write_if_changed(&mods_dir.join("disabled.flag"), b"")?;
             let _ = fs::remove_file(mods_dir.join("enabled.flag"));
         }
 
-        // Mod CRT Retro con todos los parámetros ajustables
+        // Mod CRT Retro con todos los parámetros acotados a rangos seguros
         let crt_dir = mods_dir.join("crt");
         fs::create_dir_all(&crt_dir)?;
         let crt_ini = format!(
             "[mod]\nname=Filtro CRT Retro\nenabled={}\neffect=crt\ncurvature={:.3}\nscanline={:.3}\nscanline_count=240.0\nmask=0.15\naberration={:.4}\nvignette={:.3}\nbrightness={:.2}\nsaturation={:.2}\ncorner=0.02\n",
             if config.crt_enabled { "true" } else { "false" },
-            config.crt_curvature,
-            config.crt_scanline,
-            config.crt_aberration,
-            config.crt_vignette,
-            config.crt_brightness,
-            config.crt_saturation
+            config.crt_curvature.clamp(0.0, 0.10),
+            config.crt_scanline.clamp(0.0, 0.90),
+            config.crt_aberration.clamp(0.0, 0.02),
+            config.crt_vignette.clamp(0.0, 0.60),
+            config.crt_brightness.clamp(0.50, 1.50),
+            config.crt_saturation.clamp(0.0, 2.00)
         );
-        fs::write(crt_dir.join("mod.ini"), crt_ini)?;
+        write_if_changed(&crt_dir.join("mod.ini"), crt_ini.as_bytes())?;
 
         // Mod Game Boy Clásico
         let gb_dir = mods_dir.join("gameboy");
@@ -135,7 +146,7 @@ impl ModsManager {
             "[mod]\nname=Filtro Game Boy Clasico\nenabled={}\neffect=gb\nstrength=1.0\ncontrast=1.0\nbrightness=1.0\ndither=1.0\n",
             if config.gb_enabled { "true" } else { "false" }
         );
-        fs::write(gb_dir.join("mod.ini"), gb_ini)?;
+        write_if_changed(&gb_dir.join("mod.ini"), gb_ini.as_bytes())?;
 
         Ok(())
     }

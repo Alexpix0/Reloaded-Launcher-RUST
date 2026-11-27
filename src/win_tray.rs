@@ -33,6 +33,8 @@ pub mod imp {
     const WM_NULL: u32 = 0x0000;
     const WM_CLOSE: u32 = 0x0010;
     const WM_TRAYICON: u32 = WM_APP + 1;
+    const WM_APP_SHOW_ICON: u32 = WM_APP + 2;
+    const WM_APP_HIDE_ICON: u32 = WM_APP + 3;
     const WM_DESTROY: u32 = 0x0002;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -45,6 +47,7 @@ pub mod imp {
     const NIF_TIP: u32 = 0x0000_0004;
 
     const MF_STRING: u32 = 0x0000_0000;
+    const MF_GRAYED: u32 = 0x0000_0001;
     const MF_SEPARATOR: u32 = 0x0000_0800;
     const TPM_RIGHTBUTTON: u32 = 0x0002;
     const TPM_BOTTOMALIGN: u32 = 0x0020;
@@ -144,6 +147,7 @@ pub mod imp {
         fn TranslateMessage(lpMsg: *const Msg) -> i32;
         fn DispatchMessageW(lpMsg: *const Msg) -> Lresult;
         fn PostMessageW(hWnd: Hwnd, Msg: u32, wParam: Wparam, lParam: Lparam) -> i32;
+        fn DestroyWindow(hWnd: Hwnd) -> i32;
         fn PostQuitMessage(nExitCode: i32);
         fn LoadIconW(hInstance: Hinstance, lpIconName: *const u16) -> Hicon;
         fn CreatePopupMenu() -> Hmenu;
@@ -164,6 +168,7 @@ pub mod imp {
         fn IsWindowVisible(hWnd: Hwnd) -> i32;
         fn IsIconic(hWnd: Hwnd) -> i32;
         fn GetWindowTextW(hWnd: Hwnd, lpString: *mut u16, nMaxCount: i32) -> i32;
+        fn GetClassNameW(hWnd: Hwnd, lpClassName: *mut u16, nMaxCount: i32) -> i32;
         fn GetWindowThreadProcessId(hWnd: Hwnd, lpdwProcessId: *mut u32) -> u32;
         fn EnumWindows(lpEnumFunc: extern "system" fn(Hwnd, Lparam) -> i32, lParam: Lparam) -> i32;
     }
@@ -172,6 +177,8 @@ pub mod imp {
         tx: Sender<TrayAction>,
         egui_ctx: egui::Context,
         tray_hwnd: usize,
+        desired_visible: bool,
+        game_running: bool,
     }
 
     static SHARED: Mutex<Option<TrayShared>> = Mutex::new(None);
@@ -188,11 +195,21 @@ pub mod imp {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid == ctx.target_pid && (hwnd as usize) != ctx.exclude_hwnd {
-                let mut buf = [0u16; 128];
+                let mut cls = [0u16; 64];
+                let clen = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+                if clen > 0 {
+                    let cname = String::from_utf16_lossy(&cls[..clen as usize]);
+                    if cname == "ConsoleWindowClass" || cname == "ReloadedLauncherTrayClass" {
+                        return 1;
+                    }
+                }
+                let mut buf = [0u16; 160];
                 let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
                 if len > 0 {
                     let title = String::from_utf16_lossy(&buf[..len as usize]);
-                    if title.contains("Reloaded Launcher") {
+                    if title == "Pokémon Reloaded Launcher (OpenGMK 64-bit)"
+                        || title.starts_with("Pokémon Reloaded Launcher")
+                    {
                         ctx.found = hwnd as usize;
                         return 0;
                     }
@@ -282,7 +299,9 @@ pub mod imp {
                         }
                     }
                     TrayAction::ExitLauncher => {
-                        PostMessageW(launcher_hwnd, WM_CLOSE, 0, 0);
+                        if IsWindowVisible(launcher_hwnd) == 0 {
+                            ShowWindow(launcher_hwnd, SW_SHOWNOACTIVATE);
+                        }
                     }
                 }
             }
@@ -293,23 +312,64 @@ pub mod imp {
         }
     }
 
+    unsafe fn build_notify_icon_data(hwnd: Hwnd) -> NotifyIconDataW {
+        let h_instance = GetModuleHandleW(ptr::null());
+        let h_icon = LoadIconW(h_instance, 1usize as *const u16);
+        let mut nid: NotifyIconDataW = mem::zeroed();
+        nid.cb_size = mem::size_of::<NotifyIconDataW>() as u32;
+        nid.hwnd = hwnd;
+        nid.u_id = 1;
+        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.u_callback_message = WM_TRAYICON;
+        nid.h_icon = h_icon;
+        let tip = "Pokémon Reloaded Launcher (OpenGMK)";
+        for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+            nid.sz_tip[i] = ch;
+        }
+        nid
+    }
+
     extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
         unsafe {
             match msg {
+                WM_APP_SHOW_ICON => {
+                    let mut nid = build_notify_icon_data(hwnd);
+                    Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                    Shell_NotifyIconW(NIM_ADD, &mut nid);
+                    0
+                }
+                WM_APP_HIDE_ICON => {
+                    let mut nid = build_notify_icon_data(hwnd);
+                    Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                    0
+                }
+                WM_CLOSE => {
+                    let mut nid = build_notify_icon_data(hwnd);
+                    Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                    DestroyWindow(hwnd);
+                    0
+                }
                 WM_TRAYICON => {
                     let ev = (l_param as u32) & 0xFFFF;
                     if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                         emit_action(TrayAction::ShowLauncher);
                     } else if ev == WM_RBUTTONUP {
+                        let running = SHARED
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.game_running))
+                            .unwrap_or(false);
                         let menu = CreatePopupMenu();
                         if !menu.is_null() {
                             let s1 = to_wide("Abrir Reloaded Launcher");
                             let s2 = to_wide("Iniciar Pokémon Reloaded");
                             let s3 = to_wide("Detener OpenGMK");
                             let s4 = to_wide("Salir del Launcher");
+                            let launch_flags = if running { MF_STRING | MF_GRAYED } else { MF_STRING };
+                            let kill_flags = if running { MF_STRING } else { MF_STRING | MF_GRAYED };
                             AppendMenuW(menu, MF_STRING, ID_SHOW, s1.as_ptr());
-                            AppendMenuW(menu, MF_STRING, ID_LAUNCH, s2.as_ptr());
-                            AppendMenuW(menu, MF_STRING, ID_KILL, s3.as_ptr());
+                            AppendMenuW(menu, launch_flags, ID_LAUNCH, s2.as_ptr());
+                            AppendMenuW(menu, kill_flags, ID_KILL, s3.as_ptr());
                             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                             AppendMenuW(menu, MF_STRING, ID_EXIT, s4.as_ptr());
 
@@ -350,6 +410,7 @@ pub mod imp {
 
     pub struct SystemTray {
         rx: Receiver<TrayAction>,
+        thread_handle: Option<thread::JoinHandle<()>>,
     }
 
     impl SystemTray {
@@ -360,10 +421,12 @@ pub mod imp {
                     tx,
                     egui_ctx,
                     tray_hwnd: 0,
+                    desired_visible: false,
+                    game_running: false,
                 });
             }
 
-            thread::spawn(|| unsafe {
+            let handle = thread::spawn(|| unsafe {
                 let h_instance = GetModuleHandleW(ptr::null());
                 let class_name = to_wide("ReloadedLauncherTrayClass");
                 let wc = WndClassW {
@@ -397,28 +460,21 @@ pub mod imp {
                 if hwnd.is_null() {
                     return;
                 }
+                let mut show_initially = false;
                 if let Ok(mut guard) = SHARED.lock() {
                     if let Some(shared) = guard.as_mut() {
                         shared.tray_hwnd = hwnd as usize;
+                        show_initially = shared.desired_visible;
                     }
                 }
 
-                // Cargar icono embebido recurso ID 1 (generado por build.rs)
-                let h_icon = LoadIconW(h_instance, 1usize as *const u16);
-                let mut nid: NotifyIconDataW = mem::zeroed();
-                nid.cb_size = mem::size_of::<NotifyIconDataW>() as u32;
-                nid.hwnd = hwnd;
-                nid.u_id = 1;
-                nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-                nid.u_callback_message = WM_TRAYICON;
-                nid.h_icon = h_icon;
-
-                let tip = "Pokémon Reloaded Launcher (OpenGMK)";
-                for (i, ch) in tip.encode_utf16().take(127).enumerate() {
-                    nid.sz_tip[i] = ch;
+                // Por defecto (app abierta o minimizada normalmente en barra de tareas) NO se muestra
+                // el icono en bandeja (^). Solo aparece cuando el usuario cierra a bandeja.
+                let mut nid = build_notify_icon_data(hwnd);
+                Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                if show_initially {
+                    Shell_NotifyIconW(NIM_ADD, &mut nid);
                 }
-
-                Shell_NotifyIconW(NIM_ADD, &mut nid);
 
                 let mut msg: Msg = mem::zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -429,7 +485,42 @@ pub mod imp {
                 Shell_NotifyIconW(NIM_DELETE, &mut nid);
             });
 
-            Self { rx }
+            Self {
+                rx,
+                thread_handle: Some(handle),
+            }
+        }
+
+        pub fn set_game_running(&self, running: bool) {
+            if let Ok(mut guard) = SHARED.lock() {
+                if let Some(shared) = guard.as_mut() {
+                    shared.game_running = running;
+                }
+            }
+        }
+
+        /// Muestra u oculta el icono pequeño en la bandeja del sistema (^).
+        pub fn set_icon_visible(&self, visible: bool) {
+            let hwnd = if let Ok(mut guard) = SHARED.lock() {
+                if let Some(shared) = guard.as_mut() {
+                    shared.desired_visible = visible;
+                    shared.tray_hwnd
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if hwnd != 0 {
+                unsafe {
+                    PostMessageW(
+                        hwnd as Hwnd,
+                        if visible { WM_APP_SHOW_ICON } else { WM_APP_HIDE_ICON },
+                        0,
+                        0,
+                    );
+                }
+            }
         }
 
         pub fn poll_actions(&self) -> Vec<TrayAction> {
@@ -438,6 +529,24 @@ pub mod imp {
                 out.push(act);
             }
             out
+        }
+    }
+
+    impl Drop for SystemTray {
+        fn drop(&mut self) {
+            let hwnd = if let Ok(mut guard) = SHARED.lock() {
+                guard.take().map(|s| s.tray_hwnd).unwrap_or(0)
+            } else {
+                0
+            };
+            if hwnd != 0 {
+                unsafe {
+                    PostMessageW(hwnd as Hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            if let Some(handle) = self.thread_handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -453,6 +562,8 @@ pub mod imp {
         pub fn start(_ctx: egui::Context) -> Self {
             Self
         }
+        pub fn set_game_running(&self, _running: bool) {}
+        pub fn set_icon_visible(&self, _visible: bool) {}
         pub fn poll_actions(&self) -> Vec<TrayAction> {
             Vec::new()
         }

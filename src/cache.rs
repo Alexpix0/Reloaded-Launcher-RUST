@@ -4,11 +4,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn default_schema_v1() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetCache {
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
     pub last_zip_or_dir_hash: String,
     pub is_validated: bool,
     pub validation_timestamp: i64,
@@ -20,6 +26,7 @@ pub struct AssetCache {
 impl Default for AssetCache {
     fn default() -> Self {
         Self {
+            schema_version: default_schema_v1(),
             last_zip_or_dir_hash: String::new(),
             is_validated: false,
             validation_timestamp: 0,
@@ -30,12 +37,18 @@ impl Default for AssetCache {
 }
 
 impl AssetCache {
-    const CACHE_FILE: &'static str = "launcher_cache.json";
+    pub fn cache_path() -> PathBuf {
+        crate::paths::AppPaths::get().cache_file()
+    }
 
     pub fn load() -> Self {
-        if Path::new(Self::CACHE_FILE).exists() {
-            if let Ok(data) = fs::read_to_string(Self::CACHE_FILE) {
-                if let Ok(cache) = serde_json::from_str(&data) {
+        let path = Self::cache_path();
+        if path.is_file() {
+            if let Ok(data) = fs::read_to_string(&path) {
+                if let Ok(mut cache) = serde_json::from_str::<Self>(&data) {
+                    if cache.schema_version == 0 {
+                        cache.schema_version = default_schema_v1();
+                    }
                     return cache;
                 }
             }
@@ -46,7 +59,7 @@ impl AssetCache {
     pub fn save(&self) -> io::Result<()> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        fs::write(Self::CACHE_FILE, json)
+        crate::saves::atomic_write_file(&Self::cache_path(), json.as_bytes())
     }
 
     /// Calcula un hash rápido CRC32 sobre un archivo ZIP o el contenido de la carpeta del juego

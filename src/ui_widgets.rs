@@ -264,7 +264,12 @@ pub fn draw_poke_emblem(ui: &mut egui::Ui, size: f32, angle_offset: f32) -> egui
 }
 
 /// Botón vectorial de ventana (Minimizar / Maximizar / Cerrar).
-pub fn window_control_button(ui: &mut egui::Ui, kind: WindowControlKind, is_maximized: bool) -> egui::Response {
+pub fn window_control_button(
+    ui: &mut egui::Ui,
+    kind: WindowControlKind,
+    is_maximized: bool,
+    palette: &ThemePalette,
+) -> egui::Response {
     let size = Vec2::new(34.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
@@ -272,13 +277,13 @@ pub fn window_control_button(ui: &mut egui::Ui, kind: WindowControlKind, is_maxi
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let bg_hover = match kind {
-            WindowControlKind::Close => Color32::from_rgb(220, 38, 38),
-            _ => Color32::from_rgb(34, 44, 62),
+            WindowControlKind::Close => palette.accent_red,
+            _ => lerp_color(palette.bg_control, palette.border_subtle, 0.45),
         };
         let bg = lerp_color(Color32::TRANSPARENT, bg_hover, hover_t);
         painter.rect_filled(rect, 5.0, bg);
 
-        let fg = lerp_color(Color32::from_rgb(148, 163, 184), Color32::WHITE, hover_t);
+        let fg = lerp_color(palette.text_secondary, Color32::WHITE, hover_t);
         let stroke = Stroke::new(1.4_f32, fg);
         let c = rect.center();
 
@@ -297,7 +302,7 @@ pub fn window_control_button(ui: &mut egui::Ui, kind: WindowControlKind, is_maxi
                     let front = Rect::from_center_size(Pos2::new(c.x - 1.2, c.y + 1.2), Vec2::splat(7.2));
                     let back = Rect::from_center_size(Pos2::new(c.x + 1.2, c.y - 1.2), Vec2::splat(7.2));
                     painter.rect_stroke(back, 1.0, stroke);
-                    painter.rect_filled(front, 1.0, lerp_color(Color32::from_rgb(9, 11, 17), bg_hover, hover_t));
+                    painter.rect_filled(front, 1.0, lerp_color(palette.bg_window, bg_hover, hover_t));
                     painter.rect_stroke(front, 1.0, stroke);
                 } else {
                     let box_rect = Rect::from_center_size(c, Vec2::splat(8.5));
@@ -515,7 +520,7 @@ pub fn animated_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: O
             Pos2::new(rect.right() - track_size.x * 0.5 - 2.0, rect.center().y),
             track_size,
         );
-        let track_col = lerp_color(palette.bg_control, Color32::from_rgb(37, 99, 235), on_t);
+        let track_col = lerp_color(palette.bg_control, palette.accent_secondary, on_t);
         let border_col = lerp_color(
             palette.border_subtle,
             palette.accent_secondary,
@@ -702,7 +707,7 @@ pub fn animated_progress_bar(ui: &mut egui::Ui, fraction: f32, caption: &str, pa
         painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, palette.border_subtle));
         let fill_w = (rect.width() * fraction.clamp(0.0, 1.0)).max(6.0);
         let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-        painter.rect_filled(fill_rect, 6.0, Color32::from_rgb(37, 99, 235));
+        painter.rect_filled(fill_rect, 6.0, palette.accent_secondary);
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,

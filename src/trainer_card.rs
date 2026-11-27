@@ -3,11 +3,11 @@
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct PartyMonInfo {
@@ -286,20 +286,41 @@ struct CachedSprite {
     size: [usize; 2],
 }
 
+const MAX_SPRITE_CACHE_ENTRIES: usize = 64;
+const STAT_THROTTLE: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub struct SpriteAnimatorCache {
     entries: HashMap<PathBuf, Option<CachedSprite>>,
     started_at: HashMap<PathBuf, f64>,
+    last_stat_check: HashMap<PathBuf, Instant>,
+    lru_order: VecDeque<PathBuf>,
 }
 
 impl SpriteAnimatorCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.started_at.clear();
+        self.last_stat_check.clear();
+        self.lru_order.clear();
     }
 
     pub fn reset_play_once(&mut self) {
         self.started_at.clear();
+    }
+
+    fn touch_lru(&mut self, path: &Path) {
+        if let Some(pos) = self.lru_order.iter().position(|p| p == path) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(path.to_path_buf());
+        while self.lru_order.len() > MAX_SPRITE_CACHE_ENTRIES {
+            if let Some(evict) = self.lru_order.pop_front() {
+                self.entries.remove(&evict);
+                self.started_at.remove(&evict);
+                self.last_stat_check.remove(&evict);
+            }
+        }
     }
 
     /// Devuelve `(TextureId, [w, h], sigue_animando)`.
@@ -311,18 +332,29 @@ impl SpriteAnimatorCache {
         time_secs: f64,
         loop_anim: bool,
     ) -> Option<(egui::TextureId, [usize; 2], bool)> {
-        let modified = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        let needs_reload = match self.entries.get(path) {
-            Some(Some(cached)) => cached.modified != modified,
-            Some(None) => false,
-            None => true,
-        };
+        let now = Instant::now();
+        let should_stat = !self.entries.contains_key(path)
+            || self
+                .last_stat_check
+                .get(path)
+                .map(|prev| now.duration_since(*prev) >= STAT_THROTTLE)
+                .unwrap_or(true);
 
-        if needs_reload {
-            let loaded = decode_sprite_to_textures(ctx, path, modified);
-            self.entries.insert(path.to_path_buf(), loaded);
-            self.started_at.remove(path);
+        if should_stat {
+            let modified = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+            self.last_stat_check.insert(path.to_path_buf(), now);
+            let needs_reload = match self.entries.get(path) {
+                Some(Some(cached)) => cached.modified != modified,
+                Some(None) => false,
+                None => true,
+            };
+            if needs_reload {
+                let loaded = decode_sprite_to_textures(ctx, path, modified);
+                self.entries.insert(path.to_path_buf(), loaded);
+                self.started_at.remove(path);
+            }
         }
+        self.touch_lru(path);
 
         let sprite = self.entries.get(path)?.as_ref()?;
         if sprite.frames.is_empty() {

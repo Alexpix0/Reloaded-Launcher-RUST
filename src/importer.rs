@@ -1,7 +1,9 @@
 use crate::cache::AssetCache;
+use crate::saves::{rename_with_retry, unique_temp_path_for, TempFileGuard};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use zip::ZipArchive;
@@ -12,6 +14,40 @@ pub struct ImportProgress {
     pub done_files: usize,
     pub current_file: String,
     pub finished: Option<Result<(usize, String), String>>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Valida y resuelve una ruta relativa dentro de `base_canon` rechazando rutas absolutas, UNC y `..`.
+pub fn safe_join_confined(base_canon: &Path, rel_name: &str) -> Result<PathBuf, String> {
+    if rel_name.contains('\0') {
+        return Err("Nombre de archivo inválido (NUL).".to_string());
+    }
+    let normalized = rel_name.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.starts_with("//") {
+        return Err(format!("Ruta absoluta rechazada: {}", rel_name));
+    }
+    if normalized.as_bytes().get(1) == Some(&b':') {
+        return Err(format!("Prefijo de unidad rechazado: {}", rel_name));
+    }
+
+    let mut clean_rel = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => clean_rel.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Ruta fuera de directorio permitida rechazada: {}", rel_name));
+            }
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err("Entrada vacía en archivo comprimido.".to_string());
+    }
+    let joined = base_canon.join(&clean_rel);
+    if !joined.starts_with(base_canon) {
+        return Err(format!("Escape de directorio rechazado: {}", rel_name));
+    }
+    Ok(joined)
 }
 
 pub struct GameImporter;
@@ -88,13 +124,18 @@ impl GameImporter {
         if !target_dir.exists() {
             fs::create_dir_all(target_dir)?;
         }
+        let base_canon = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+        let cancel_flag = progress
+            .and_then(|p| p.lock().ok().map(|g| Arc::clone(&g.cancel)));
 
         let mut extracted_count = 0usize;
-        sevenz_rust::decompress_file_with_extract_fn(archive_path, target_dir, |entry, reader, dest| {
-            let name = entry.name();
-            if name.contains("..") {
-                return Ok(false);
+        sevenz_rust::decompress_file_with_extract_fn(archive_path, &base_canon, |entry, reader, _dest| {
+            if cancel_flag.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Extracción cancelada por el usuario.").into());
             }
+            let name = entry.name();
+            let safe_dest = safe_join_confined(&base_canon, name)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
             if !entry.is_directory() {
                 extracted_count += 1;
                 if let Some(p) = progress {
@@ -104,7 +145,7 @@ impl GameImporter {
                     }
                 }
             }
-            sevenz_rust::default_entry_extract_fn(entry, reader, dest)
+            sevenz_rust::default_entry_extract_fn(entry, reader, &safe_dest)
         })
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Error 7z: {}", e)))?;
 
@@ -120,6 +161,9 @@ impl GameImporter {
         if !target_dir.exists() {
             fs::create_dir_all(target_dir)?;
         }
+        let base_canon = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+        let cancel_flag = progress
+            .and_then(|p| p.lock().ok().map(|g| Arc::clone(&g.cancel)));
 
         let file = File::open(zip_path)?;
         let mut archive = ZipArchive::new(file)?;
@@ -133,21 +177,24 @@ impl GameImporter {
         let mut extracted_count = 0;
 
         for i in 0..total {
+            if cancel_flag.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Extracción cancelada por el usuario."));
+            }
             let mut entry = archive.by_index(i)?;
-            let enclosed_name = match entry.enclosed_name() {
-                Some(path) => path.to_owned(),
-                None => continue,
+            let raw_name = entry.name().to_string();
+            let outpath = match safe_join_confined(&base_canon, &raw_name) {
+                Ok(p) => p,
+                Err(_) => continue,
             };
 
             if let Some(p) = progress {
                 if let Ok(mut g) = p.lock() {
                     g.done_files = i + 1;
-                    g.current_file = enclosed_name.to_string_lossy().to_string();
+                    g.current_file = raw_name.clone();
                 }
             }
 
-            let outpath = target_dir.join(enclosed_name);
-            if entry.name().ends_with('/') {
+            if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
                 fs::create_dir_all(&outpath)?;
             } else {
                 if let Some(parent) = outpath.parent() {
@@ -155,8 +202,15 @@ impl GameImporter {
                         fs::create_dir_all(parent)?;
                     }
                 }
-                let mut outfile = File::create(&outpath)?;
-                io::copy(&mut entry, &mut outfile)?;
+                let tmp_out = unique_temp_path_for(&outpath);
+                let mut guard = TempFileGuard::new(tmp_out.clone());
+                {
+                    let mut outfile = File::create(&tmp_out)?;
+                    io::copy(&mut entry, &mut outfile)?;
+                    outfile.sync_all()?;
+                }
+                rename_with_retry(&tmp_out, &outpath)?;
+                guard.defuse();
                 extracted_count += 1;
             }
         }
@@ -244,7 +298,14 @@ impl GameImporter {
         bin_dir: &Path,
         host_ip_port: &str,
     ) -> Result<usize, String> {
-        let file = File::create(dest_zip).map_err(|e| format!("No se pudo crear ZIP portátil: {}", e))?;
+        if let Some(parent) = dest_zip.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("No se pudo preparar directorio ZIP: {}", e))?;
+            }
+        }
+        let tmp_zip = unique_temp_path_for(dest_zip);
+        let mut guard = TempFileGuard::new(tmp_zip.clone());
+        let file = File::create(&tmp_zip).map_err(|e| format!("No se pudo crear ZIP portátil: {}", e))?;
         let mut zip = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
@@ -344,7 +405,11 @@ impl GameImporter {
         );
         push_bytes(&mut zip, &mut count, opts, "LEEME_LAN.txt", readme.as_bytes())?;
 
-        zip.finish().map_err(|e| format!("Error finalizando ZIP portátil: {}", e))?;
+        let finished = zip.finish().map_err(|e| format!("Error finalizando ZIP portátil: {}", e))?;
+        finished.sync_all().map_err(|e| format!("Error sincronizando ZIP portátil: {}", e))?;
+        drop(finished);
+        rename_with_retry(&tmp_zip, dest_zip).map_err(|e| format!("Error guardando ZIP portátil: {}", e))?;
+        guard.defuse();
         Ok(count)
     }
 }
@@ -383,6 +448,55 @@ mod tests {
         assert!(names.iter().any(|n| n == "game/online.paquete"));
         assert!(names.iter().any(|n| n == "bin/gm8emulator-online.exe"));
         assert!(names.iter().any(|n| n == "LEEME_LAN.txt"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_confinement_blocks_traversal_and_absolute_paths() {
+        let base = std::env::temp_dir().join(format!("reloaded_imp_confine_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        assert!(safe_join_confined(&base, "..\\evil.exe").is_err());
+        assert!(safe_join_confined(&base, "sub/../../evil.exe").is_err());
+        assert!(safe_join_confined(&base, "C:\\Windows\\system32\\cmd.exe").is_err());
+        assert!(safe_join_confined(&base, "D:drive_rel.txt").is_err());
+        assert!(safe_join_confined(&base, "/abs/path").is_err());
+        assert!(safe_join_confined(&base, "ok\0nul.txt").is_err());
+
+        let ok = safe_join_confined(&base, "data/text/mundo.txt").unwrap();
+        assert!(ok.ends_with("mundo.txt"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_zip_aborts_cleanly_when_cancelled() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("reloaded_imp_cancel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("pkg.zip");
+        let dest_dir = base.join("out");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for i in 0..5 {
+                zw.start_file(format!("file_{}.txt", i), opts).unwrap();
+                zw.write_all(b"payload").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let progress = Arc::new(Mutex::new(ImportProgress {
+            total_files: 5,
+            cancel: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        }));
+        let res = GameImporter::extract_zip_internal(&zip_path, &dest_dir, Some(&progress));
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Interrupted);
 
         let _ = fs::remove_dir_all(&base);
     }

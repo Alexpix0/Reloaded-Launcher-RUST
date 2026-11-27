@@ -22,15 +22,12 @@ pub struct SpritePackProgress {
     pub done: usize,
     pub errors: usize,
     pub finished_msg: Option<String>,
+    pub cancel: Arc<AtomicBool>,
 }
 
-/// Directorio raíz propio del launcher (`<exe_dir>/sprites/pokemon`).
+/// Directorio raíz propio del launcher (`sprites/pokemon` bajo `data_root`).
 pub fn sprites_root_dir() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("sprites").join("pokemon")
+    crate::paths::AppPaths::get().sprites_dir()
 }
 
 /// Ruta local del sprite en la caché propia del launcher (si existe en disco).
@@ -79,7 +76,7 @@ fn download_one_sprite(root: &Path, species: i32, shiny: bool) -> bool {
     } else {
         format!("/PokeAPI/sprites/master/sprites/pokemon/{}.png", species)
     };
-    let Ok(bytes) = win_opt::http_get_bytes(POKEAPI_HOST, 443, &url_path, 512 * 1024) else {
+    let Ok(bytes) = win_opt::http_get_bytes(POKEAPI_HOST, 443, &url_path, 128 * 1024) else {
         return false;
     };
     // Validamos cabecera PNG (`89 50 4E 47`) antes de guardar atómicamente.
@@ -87,6 +84,19 @@ fn download_one_sprite(root: &Path, species: i32, shiny: bool) -> bool {
         return false;
     }
     atomic_write_file(&dst, &bytes).is_ok()
+}
+
+struct InFlightSpriteGuard(Vec<(i32, bool)>);
+impl Drop for InFlightSpriteGuard {
+    fn drop(&mut self) {
+        if let Some(set) = IN_FLIGHT.get() {
+            if let Ok(mut guard) = set.lock() {
+                for key in &self.0 {
+                    guard.remove(key);
+                }
+            }
+        }
+    }
 }
 
 /// Descarga en segundo plano (sin bloquear la UI) las especies faltantes del equipo actual.
@@ -111,7 +121,8 @@ pub fn ensure_party_sprites_async(party: &[(i32, bool)]) {
         return;
     }
     thread::spawn(move || {
-        for (species, shiny) in missing {
+        let _guard = InFlightSpriteGuard(missing.clone());
+        for &(species, shiny) in &missing {
             let _ = download_one_sprite(&root, species, shiny);
         }
     });
@@ -119,6 +130,7 @@ pub fn ensure_party_sprites_async(party: &[(i32, bool)]) {
 
 /// Descarga los 1,025 sprites Pokémon (#1..=#1025) a `sprites/pokemon/` usando 8 hilos paralelos.
 pub fn start_bulk_download_1025(progress: Arc<Mutex<SpritePackProgress>>) {
+    let stop = Arc::new(AtomicBool::new(false));
     {
         let Ok(mut p) = progress.lock() else {
             return;
@@ -132,6 +144,7 @@ pub fn start_bulk_download_1025(progress: Arc<Mutex<SpritePackProgress>>) {
             done: 0,
             errors: 0,
             finished_msg: None,
+            cancel: Arc::clone(&stop),
         };
     }
 
@@ -141,7 +154,6 @@ pub fn start_bulk_download_1025(progress: Arc<Mutex<SpritePackProgress>>) {
         let next_id = Arc::new(AtomicUsize::new(1));
         let done = Arc::new(AtomicUsize::new(0));
         let errors = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
 
         let mut workers = Vec::new();
         for _ in 0..8 {
@@ -176,11 +188,14 @@ pub fn start_bulk_download_1025(progress: Arc<Mutex<SpritePackProgress>>) {
         }
         let d = done.load(Ordering::Relaxed);
         let e = errors.load(Ordering::Relaxed);
+        let was_cancelled = stop.load(Ordering::Relaxed);
         if let Ok(mut p) = progress.lock() {
             p.running = false;
             p.done = d;
             p.errors = e;
-            p.finished_msg = Some(if e == 0 {
+            p.finished_msg = Some(if was_cancelled {
+                format!("Descarga cancelada ({}/1025 sprites guardados).", d.saturating_sub(e))
+            } else if e == 0 {
                 format!("1025/1025 sprites Pokémon listos en {}.", root.display())
             } else {
                 format!("Descargados {}/1025 sprites ({} pendientes por red).", d.saturating_sub(e), e)

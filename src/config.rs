@@ -248,6 +248,9 @@ impl OnlineEngineConfig {
         Ok(target)
     }
 }
+fn default_schema_v1() -> u32 {
+    1
+}
 fn default_crt_aberration() -> f32 {
     0.002
 }
@@ -259,6 +262,50 @@ fn default_crt_brightness() -> f32 {
 }
 fn default_crt_saturation() -> f32 {
     1.0
+}
+fn default_quick_menu_key() -> String {
+    "F11".to_string()
+}
+fn default_turbo_key() -> String {
+    "F8".to_string()
+}
+fn default_turbo_mult() -> f32 {
+    2.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControllerModel {
+    Auto,
+    Xbox,
+    PlayStation,
+    SwitchPro,
+    Generic,
+}
+
+impl Default for ControllerModel {
+    fn default() -> Self {
+        ControllerModel::Auto
+    }
+}
+
+impl ControllerModel {
+    pub const ALL: [ControllerModel; 5] = [
+        ControllerModel::Auto,
+        ControllerModel::Xbox,
+        ControllerModel::PlayStation,
+        ControllerModel::SwitchPro,
+        ControllerModel::Generic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ControllerModel::Auto => "Auto",
+            ControllerModel::Xbox => "Xbox Series",
+            ControllerModel::PlayStation => "PS4 / PS5",
+            ControllerModel::SwitchPro => "Switch Pro",
+            ControllerModel::Generic => "Genérico",
+        }
+    }
 }
 fn default_retention() -> usize {
     15
@@ -272,6 +319,8 @@ fn default_window_size() -> [f32; 2] {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
     pub runner_path: PathBuf,
     pub game_path: PathBuf,
     pub fps_mode: FpsMode,
@@ -319,11 +368,20 @@ pub struct LauncherConfig {
     pub custom_soundfont: Option<PathBuf>,
     #[serde(default)]
     pub online: OnlineEngineConfig,
+    #[serde(default)]
+    pub controller_model: ControllerModel,
+    #[serde(default = "default_quick_menu_key")]
+    pub quick_menu_key: String,
+    #[serde(default = "default_turbo_key")]
+    pub turbo_key: String,
+    #[serde(default = "default_turbo_mult")]
+    pub default_turbo_mult: f32,
 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
+            schema_version: default_schema_v1(),
             runner_path: PathBuf::from("bin").join("gm8emulator.exe"),
             game_path: PathBuf::from("game"),
             fps_mode: FpsMode::Fps60,
@@ -352,27 +410,107 @@ impl Default for LauncherConfig {
             soundfont_enabled: true,
             custom_soundfont: None,
             online: OnlineEngineConfig::default(),
+            controller_model: ControllerModel::Auto,
+            quick_menu_key: default_quick_menu_key(),
+            turbo_key: default_turbo_key(),
+            default_turbo_mult: default_turbo_mult(),
         }
     }
 }
 
 impl LauncherConfig {
-    const CONFIG_FILE: &'static str = "launcher_config.json";
+    pub fn config_path() -> PathBuf {
+        crate::paths::AppPaths::get().config_file()
+    }
 
-    pub fn load() -> Self {
-        if Path::new(Self::CONFIG_FILE).exists() {
-            if let Ok(data) = fs::read_to_string(Self::CONFIG_FILE) {
-                if let Ok(cfg) = serde_json::from_str(&data) {
-                    return cfg;
+    pub fn effective_runner_path(&self) -> PathBuf {
+        crate::paths::AppPaths::get().resolve_install(&self.runner_path)
+    }
+
+    pub fn effective_game_path(&self) -> PathBuf {
+        crate::paths::AppPaths::get().resolve_install(&self.game_path)
+    }
+
+    pub fn effective_backups_dir(&self) -> PathBuf {
+        crate::paths::AppPaths::get().resolve_data(&self.backups_dir)
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        let bak_path = path.with_extension("json.bak");
+        for cand in [path, bak_path.as_path()] {
+            if cand.is_file() {
+                if let Ok(data) = fs::read_to_string(cand) {
+                    if let Ok(mut cfg) = serde_json::from_str::<Self>(&data) {
+                        if cfg.schema_version == 0 {
+                            cfg.schema_version = default_schema_v1();
+                        }
+                        return cfg;
+                    }
                 }
             }
         }
         Self::default()
     }
 
-    pub fn save(&self) -> Result<(), std::io::Error> {
+    pub fn load() -> Self {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        crate::saves::atomic_write_file(Path::new(Self::CONFIG_FILE), json.as_bytes())
+        if path.is_file() {
+            if let Ok(existing) = fs::read(path) {
+                if serde_json::from_slice::<Self>(&existing).is_ok() {
+                    let _ = crate::saves::atomic_write_file(&path.with_extension("json.bak"), &existing);
+                }
+            }
+        }
+        crate::saves::atomic_write_file(path, json.as_bytes())
+    }
+
+    pub fn save(&self) -> Result<(), std::io::Error> {
+        self.save_to_path(&Self::config_path())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_json_deserializes_and_recovers_from_bak() {
+        let legacy_json = r#"{
+            "runner_path": "bin\\gm8emulator.exe",
+            "game_path": "game",
+            "fps_mode": "Fps60",
+            "show_fps": false,
+            "auto_backup_saves": true,
+            "strict_data_check": false,
+            "crt_enabled": false,
+            "crt_curvature": 0.03,
+            "crt_scanline": 0.25,
+            "gb_enabled": false
+        }"#;
+        let cfg: LauncherConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.quick_menu_key, default_quick_menu_key());
+        assert_eq!(cfg.turbo_key, default_turbo_key());
+        assert_eq!(cfg.default_turbo_mult, default_turbo_mult());
+
+        let dir = std::env::temp_dir().join(format!("reloaded_cfg_bak_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("launcher_config.json");
+        let mut custom = LauncherConfig::default();
+        custom.fps_mode = FpsMode::Fps120;
+        custom.save_to_path(&cfg_file).unwrap();
+        custom.fps_mode = FpsMode::AutoVsync;
+        custom.save_to_path(&cfg_file).unwrap();
+        // Corromper primario y verificar recuperación automática desde .json.bak
+        fs::write(&cfg_file, "{corrupt_json").unwrap();
+        let recovered = LauncherConfig::load_from_path(&cfg_file);
+        assert_eq!(recovered.fps_mode, FpsMode::Fps120);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

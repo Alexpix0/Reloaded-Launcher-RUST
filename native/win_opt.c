@@ -55,6 +55,18 @@ static HRESULT dxgi_adapter_desc1(void* adapter, MINI_DXGI_ADAPTER_DESC1* desc) 
     return ((FnDesc)vtbl[10])(adapter, desc);
 }
 
+uint32_t winopt_display_refresh_hz(void) {
+    DEVMODEW dm;
+    memset(&dm, 0, sizeof(dm));
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm)) {
+        if (dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 500) {
+            return (uint32_t)dm.dmDisplayFrequency;
+        }
+    }
+    return 60;
+}
+
 int winopt_probe_hardware(WinOptHardwareInfo* out) {
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
@@ -178,6 +190,7 @@ int winopt_http_get_https(
     const uint16_t* host_w,
     uint16_t port,
     const uint16_t* path_w,
+    const uint16_t* user_agent_w,
     char* out_buf,
     int out_cap,
     int* out_len
@@ -185,8 +198,12 @@ int winopt_http_get_https(
     if (!host_w || !path_w || !out_buf || out_cap <= 1) return 0;
     if (out_len) *out_len = 0;
 
+    LPCWSTR ua = (user_agent_w && user_agent_w[0] != 0)
+        ? (LPCWSTR)user_agent_w
+        : L"ReloadedLauncher/1.1.1";
+
     HINTERNET hSession = WinHttpOpen(
-        L"ReloadedLauncher/1.0",
+        ua,
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -194,7 +211,7 @@ int winopt_http_get_https(
     );
     if (!hSession) return 0;
 
-    WinHttpSetTimeouts(hSession, 4000, 4000, 5000, 8000);
+    WinHttpSetTimeouts(hSession, 4000, 5000, 6000, 10000);
     HINTERNET hConnect = WinHttpConnect(hSession, (LPCWSTR)host_w, (INTERNET_PORT)port, 0);
     if (!hConnect) {
         WinHttpCloseHandle(hSession);
@@ -225,22 +242,41 @@ int winopt_http_get_https(
         );
         if (status >= 200 && status < 300) {
             int total = 0;
+            int io_failed = 0;
             DWORD avail = 0;
-            while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-                if (total >= out_cap - 1) break;
-                DWORD to_read = avail;
-                if ((int)to_read > (out_cap - 1 - total)) {
-                    to_read = (DWORD)(out_cap - 1 - total);
+            while (WinHttpQueryDataAvailable(hRequest, &avail)) {
+                if (avail == 0) {
+                    ok = 1;
+                    break;
                 }
+                int remaining = out_cap - 1 - total;
+                if (remaining <= 0 || avail > (DWORD)remaining) {
+                    ok = -2;
+                    io_failed = 1;
+                    break;
+                }
+                DWORD to_read = avail;
                 DWORD read_now = 0;
-                if (!WinHttpReadData(hRequest, out_buf + total, to_read, &read_now) || read_now == 0) {
+                if (!WinHttpReadData(hRequest, out_buf + total, to_read, &read_now)) {
+                    io_failed = 1;
+                    break;
+                }
+                if (read_now == 0) {
+                    ok = 1;
                     break;
                 }
                 total += (int)read_now;
             }
-            out_buf[total] = '\0';
-            if (out_len) *out_len = total;
-            ok = 1;
+            if (!io_failed && ok == 0) {
+                ok = 0;
+            }
+            if (ok == 1) {
+                out_buf[total] = '\0';
+                if (out_len) *out_len = total;
+            } else {
+                out_buf[0] = '\0';
+                if (out_len) *out_len = 0;
+            }
         }
     }
 
@@ -248,5 +284,138 @@ int winopt_http_get_https(
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return ok;
+}
+
+int winopt_http_download_to_file(
+    const uint16_t* host_w,
+    uint16_t port,
+    const uint16_t* path_w,
+    const uint16_t* out_path_w,
+    const uint16_t* user_agent_w,
+    uint64_t max_bytes,
+    const volatile uint8_t* cancel_flag,
+    uint64_t* out_written
+) {
+    if (!host_w || !path_w || !out_path_w || out_path_w[0] == 0) return 0;
+    if (out_written) *out_written = 0;
+
+    LPCWSTR ua = (user_agent_w && user_agent_w[0] != 0)
+        ? (LPCWSTR)user_agent_w
+        : L"ReloadedLauncher/1.1.1";
+
+    HINTERNET hSession = WinHttpOpen(
+        ua,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0
+    );
+    if (!hSession) return 0;
+
+    WinHttpSetTimeouts(hSession, 5000, 8000, 10000, 30000);
+    HINTERNET hConnect = WinHttpConnect(hSession, (LPCWSTR)host_w, (INTERNET_PORT)port, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        return 0;
+    }
+
+    DWORD flags = (port == 443) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(
+        hConnect, L"GET", (LPCWSTR)path_w,
+        NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags
+    );
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return 0;
+    }
+
+    int rc = 0;
+    if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hRequest, NULL)) {
+        DWORD status = 0;
+        DWORD status_sz = sizeof(status);
+        WinHttpQueryHeaders(
+            hRequest,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status, &status_sz, WINHTTP_NO_HEADER_INDEX
+        );
+        if (status >= 200 && status < 300) {
+            HANDLE hFile = CreateFileW(
+                (LPCWSTR)out_path_w,
+                GENERIC_WRITE,
+                0,
+                NULL,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                NULL
+            );
+            if (hFile == INVALID_HANDLE_VALUE) {
+                rc = -4;
+            } else {
+                uint8_t chunk[32768];
+                uint64_t total = 0;
+                DWORD avail = 0;
+                int finished = 1;
+                while (WinHttpQueryDataAvailable(hRequest, &avail)) {
+                    if (cancel_flag && *cancel_flag != 0) {
+                        rc = -3;
+                        finished = 0;
+                        break;
+                    }
+                    if (avail == 0) {
+                        break;
+                    }
+                    while (avail > 0) {
+                        if (cancel_flag && *cancel_flag != 0) {
+                            rc = -3;
+                            finished = 0;
+                            break;
+                        }
+                        DWORD to_read = avail > (DWORD)sizeof(chunk) ? (DWORD)sizeof(chunk) : avail;
+                        DWORD read_now = 0;
+                        if (!WinHttpReadData(hRequest, chunk, to_read, &read_now)) {
+                            rc = 0;
+                            finished = 0;
+                            break;
+                        }
+                        if (read_now == 0) {
+                            avail = 0;
+                            break;
+                        }
+                        if (max_bytes > 0 && (total + (uint64_t)read_now) > max_bytes) {
+                            rc = -2;
+                            finished = 0;
+                            break;
+                        }
+                        DWORD written_now = 0;
+                        if (!WriteFile(hFile, chunk, read_now, &written_now, NULL) || written_now != read_now) {
+                            rc = -4;
+                            finished = 0;
+                            break;
+                        }
+                        total += (uint64_t)written_now;
+                        avail -= read_now;
+                    }
+                    if (!finished) break;
+                }
+                if (finished) {
+                    FlushFileBuffers(hFile);
+                    CloseHandle(hFile);
+                    if (out_written) *out_written = total;
+                    rc = 1;
+                } else {
+                    CloseHandle(hFile);
+                    DeleteFileW((LPCWSTR)out_path_w);
+                }
+            }
+        }
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return rc;
 }
 #endif

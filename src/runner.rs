@@ -8,10 +8,49 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Tokeniza argumentos extra respetando comillas simples o dobles y espacios internos.
+pub fn parse_extra_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => {
+                cur.push(ch);
+                in_token = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        args.push(cur);
+    }
+    args
+}
 
 const MAX_ENGINE_LOGS: usize = 120;
 
@@ -37,6 +76,7 @@ pub struct EngineSupervisor {
     event_rx: Option<Receiver<RunnerEvent>>,
     last_log: Option<String>,
     online_logs: Arc<Mutex<VecDeque<String>>>,
+    shared_pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl Default for EngineSupervisor {
@@ -46,6 +86,7 @@ impl Default for EngineSupervisor {
             event_rx: None,
             last_log: None,
             online_logs: Arc::new(Mutex::new(VecDeque::new())),
+            shared_pid: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -90,12 +131,14 @@ impl EngineSupervisor {
     pub fn active_pid(&self) -> Option<u32> {
         if let RunnerStatus::Running { pid, .. } = self.status {
             Some(pid)
+        } else if matches!(self.status, RunnerStatus::Starting) {
+            self.shared_pid.lock().ok().and_then(|g| *g)
         } else {
             None
         }
     }
 
-    /// Termina a la fuerza el proceso de OpenGMK en caso de bloqueo
+    /// Termina a la fuerza el árbol de procesos de OpenGMK en caso de bloqueo
     pub fn terminate_running(&mut self) -> Result<(), String> {
         let Some(pid) = self.active_pid() else {
             return Err("No hay ningún proceso OpenGMK en ejecución.".to_string());
@@ -104,7 +147,7 @@ impl EngineSupervisor {
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             let status = Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
+                .args(["/F", "/T", "/PID", &pid.to_string()])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .map_err(|e| format!("Error ejecutando taskkill: {}", e))?;
@@ -154,8 +197,11 @@ impl EngineSupervisor {
     /// Localiza el binario ejecutable estándar de OpenGMK (`gm8emulator.exe`),
     /// rechazando cualquier ejecutable que sea un lanzador GUI externo.
     pub fn resolve_runner_path(cfg_path: &Path) -> Option<PathBuf> {
+        let paths = crate::paths::AppPaths::get();
         let candidates = [
-            cfg_path.to_path_buf(),
+            paths.resolve_install(cfg_path),
+            paths.default_bin_dir().join("gm8emulator.exe"),
+            paths.install_root.join("gm8emulator.exe"),
             PathBuf::from("bin").join("gm8emulator.exe"),
             PathBuf::from("gm8emulator.exe"),
             PathBuf::from("../reloaded-android-1.0.0 TO .EXE/src/OpenGMK/target/release/gm8emulator.exe"),
@@ -173,8 +219,11 @@ impl EngineSupervisor {
     /// Localiza el motor directo oficial OpenGMK Online (`bin/gm8emulator-online.exe`),
     /// verificando estrictamente que sea un motor real (`motor64`) y nunca un lanzador externo.
     pub fn resolve_online_runner_path(cfg_path: &Path) -> Option<PathBuf> {
+        let paths = crate::paths::AppPaths::get();
+        let resolved_cfg = paths.resolve_install(cfg_path);
         let candidates = [
-            crate::online_sync::online_engine_path(cfg_path),
+            crate::online_sync::online_engine_path(&resolved_cfg),
+            paths.default_bin_dir().join("gm8emulator-online.exe"),
             PathBuf::from("bin").join("gm8emulator-online.exe"),
             PathBuf::from("gm8emulator-online.exe"),
         ];
@@ -186,8 +235,11 @@ impl EngineSupervisor {
 
     /// Devuelve verdadero si existe un ejecutable GUI inválido ocupando `gm8emulator-online.exe`.
     pub fn has_invalid_online_launcher_stub(cfg_path: &Path) -> bool {
+        let paths = crate::paths::AppPaths::get();
+        let resolved_cfg = paths.resolve_install(cfg_path);
         [
-            crate::online_sync::online_engine_path(cfg_path),
+            crate::online_sync::online_engine_path(&resolved_cfg),
+            paths.default_bin_dir().join("gm8emulator-online.exe"),
             PathBuf::from("bin").join("gm8emulator-online.exe"),
         ]
         .iter()
@@ -207,11 +259,12 @@ impl EngineSupervisor {
     }
 
     fn resolve_game_file(config: &LauncherConfig) -> PathBuf {
-        if config.game_path.is_file() {
-            config.game_path.clone()
+        let game_path = config.effective_game_path();
+        if game_path.is_file() {
+            game_path
         } else {
-            let (_, detected_exe) = GameImporter::check_game_folder(&config.game_path);
-            detected_exe.unwrap_or_else(|| config.game_path.clone())
+            let (_, detected_exe) = GameImporter::check_game_folder(&game_path);
+            detected_exe.unwrap_or(game_path)
         }
     }
 
@@ -239,10 +292,11 @@ impl EngineSupervisor {
             ));
         }
 
-        let game_dir = if config.game_path.is_file() {
-            config.game_path.parent().unwrap_or_else(|| Path::new("."))
+        let eff_game = config.effective_game_path();
+        let game_dir = if eff_game.is_file() {
+            eff_game.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
         } else {
-            config.game_path.as_path()
+            eff_game
         };
 
         if !config.online.enabled {
@@ -252,7 +306,7 @@ impl EngineSupervisor {
                     config.runner_path
                 )
             })?;
-            let _ = config.online.write_to_game_dir(&config.game_path);
+            let _ = config.online.write_to_game_dir(&game_dir);
             return Ok(runner);
         }
 
@@ -278,7 +332,7 @@ impl EngineSupervisor {
                     e
                 )
             })?;
-            let _ = norm.write_to_game_dir(&config.game_path);
+            let _ = norm.write_to_game_dir(&game_dir);
             Ok(runner)
         } else {
             let runner = Self::resolve_runner_path(&config.runner_path).ok_or_else(|| {
@@ -293,7 +347,7 @@ impl EngineSupervisor {
                     norm.server
                 )
             })?;
-            let _ = norm.write_to_game_dir(&config.game_path);
+            let _ = norm.write_to_game_dir(&game_dir);
             Ok(runner)
         }
     }
@@ -315,6 +369,14 @@ impl EngineSupervisor {
                 cmd.creation_flags(flags);
             }
         }
+        let game_dir = if config.game_path.is_file() {
+            config.game_path.parent().unwrap_or_else(|| Path::new("."))
+        } else {
+            config.game_path.as_path()
+        };
+        if game_dir.is_dir() {
+            cmd.current_dir(game_dir);
+        }
         cmd.arg(game_file);
 
         let controls_path = crate::controls::controls_conf_path(&config.game_path);
@@ -324,11 +386,6 @@ impl EngineSupervisor {
 
         let norm = config.online.normalized();
         let _ = norm.write_to_game_dir(&config.game_path);
-        let game_dir = if config.game_path.is_file() {
-            config.game_path.parent().unwrap_or_else(|| Path::new("."))
-        } else {
-            config.game_path.as_path()
-        };
 
         // Audio SoundFont oficial (musica.sf2 o personalizado) disponible en Offline, LAN y Online
         if config.soundfont_enabled {
@@ -367,6 +424,20 @@ impl EngineSupervisor {
         if let Some(render_mode) = config.fps_mode.to_arg() {
             cmd.arg("-R").arg(render_mode);
         }
+        let hz = crate::win_opt::display_refresh_hz();
+        if std::env::var_os("OPENGMK_RENDER_HZ").is_none() {
+            cmd.env("OPENGMK_RENDER_HZ", hz.to_string());
+        }
+        if !config.quick_menu_key.trim().is_empty() {
+            cmd.env("OPENGMK_QUICKMENU_KEY", config.quick_menu_key.trim());
+        }
+        if !config.turbo_key.trim().is_empty() {
+            cmd.env("OPENGMK_SPEED_KEY", config.turbo_key.trim());
+        }
+        cmd.env(
+            "OPENGMK_TURBO_MULT",
+            format!("{:.2}", config.default_turbo_mult.clamp(1.0, 20.0)),
+        );
 
         if config.show_fps {
             cmd.arg("-F");
@@ -376,7 +447,7 @@ impl EngineSupervisor {
             cmd.arg("-s");
         }
 
-        for extra in config.extra_args.split_whitespace() {
+        for extra in parse_extra_args(&config.extra_args) {
             if !extra.is_empty() {
                 cmd.arg(extra);
             }
@@ -388,13 +459,8 @@ impl EngineSupervisor {
     /// Genera vista previa legible de la línea de comandos que se enviará a OpenGMK
     pub fn build_command_preview(config: &LauncherConfig) -> String {
         let runner = Self::select_runner_for_config(config)
-            .unwrap_or_else(|| config.runner_path.clone());
-        let game_file = if config.game_path.is_file() {
-            config.game_path.clone()
-        } else {
-            let (_, detected_exe) = GameImporter::check_game_folder(&config.game_path);
-            detected_exe.unwrap_or_else(|| config.game_path.clone())
-        };
+            .unwrap_or_else(|| config.effective_runner_path());
+        let game_file = Self::resolve_game_file(config);
 
         let mut parts = vec![
             format!("\"{}\"", runner.display()),
@@ -424,16 +490,22 @@ impl EngineSupervisor {
             .spawn()
             .map_err(|e| format!("Error ejecutando OpenGMK: {}", e))?;
         let pid = child.id();
-        let icon_handle = thread::spawn(move || crate::win_icon::imp::apply_game_exe_icon(pid, &game_file));
+        let stop_icon = Arc::new(AtomicBool::new(false));
+        let stop_icon_w = Arc::clone(&stop_icon);
+        let icon_handle = thread::spawn(move || crate::win_icon::imp::apply_game_exe_icon(pid, &game_file, stop_icon_w));
         let status = child
             .wait()
             .map_err(|e| format!("Error esperando OpenGMK: {}", e))?;
+        stop_icon.store(true, Ordering::Relaxed);
         let _guard = icon_handle.join();
         Ok(status.code().unwrap_or(0))
     }
 
     /// Lanza el motor de forma desacoplada con supervisión activa y captura de logs en vivo
     pub fn launch(&mut self, config: &LauncherConfig) -> Result<(), String> {
+        if matches!(self.status, RunnerStatus::Starting | RunnerStatus::Running { .. }) {
+            return Err("OpenGMK ya está iniciándose o en ejecución.".to_string());
+        }
         let runner_exe = Self::verify_launch_integrity(config)?;
         let _ = crate::win_opt::pin_high_perf_gpu_for_exe(&runner_exe);
         let game_file = Self::resolve_game_file(config);
@@ -451,23 +523,33 @@ impl EngineSupervisor {
             .to_string();
         push_log_line(&self.online_logs, format!("[launcher] Motor: {}", motor_name));
 
+        if let Ok(mut sp) = self.shared_pid.lock() {
+            *sp = None;
+        }
         let (tx, rx): (Sender<RunnerEvent>, Receiver<RunnerEvent>) = channel();
         self.event_rx = Some(rx);
         self.status = RunnerStatus::Starting;
         let logs_buf = Arc::clone(&self.online_logs);
+        let shared_pid = Arc::clone(&self.shared_pid);
 
         thread::spawn(move || {
-            let _power_guard = crate::win_opt::enable_temp_high_performance();
+            let power_guard = crate::win_opt::enable_temp_high_performance();
+            crate::win_opt::register_active_power_plan(&power_guard);
             let start = Instant::now();
             let mut child: Child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    crate::win_opt::clear_active_power_plan();
+                    drop(power_guard);
                     let _ = tx.send(RunnerEvent::Crashed(-1, format!("Error al iniciar proceso OpenGMK: {}", e)));
                     return;
                 }
             };
 
             let pid = child.id();
+            if let Ok(mut sp) = shared_pid.lock() {
+                *sp = Some(pid);
+            }
             let _ = tx.send(RunnerEvent::Started(pid));
 
             let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -512,10 +594,16 @@ impl EngineSupervisor {
             });
 
             // Aplicar el icono del .exe original a la ventana de OpenGMK en cuanto aparezca
-            let icon_thread = thread::spawn(move || crate::win_icon::imp::apply_game_exe_icon(pid, &game_file));
+            let stop_icon = Arc::new(AtomicBool::new(false));
+            let stop_icon_w = Arc::clone(&stop_icon);
+            let icon_thread = thread::spawn(move || crate::win_icon::imp::apply_game_exe_icon(pid, &game_file, stop_icon_w));
 
             match child.wait() {
                 Ok(status) => {
+                    stop_icon.store(true, Ordering::Relaxed);
+                    if let Ok(mut sp) = shared_pid.lock() {
+                        *sp = None;
+                    }
                     if let Some(h) = out_handle {
                         let _ = h.join();
                     }
@@ -523,6 +611,8 @@ impl EngineSupervisor {
                         let _ = h.join();
                     }
                     let _icon_guard = icon_thread.join();
+                    crate::win_opt::clear_active_power_plan();
+                    drop(power_guard);
                     let duration = start.elapsed();
                     let code = status.code().unwrap_or(-1);
 
@@ -541,7 +631,13 @@ impl EngineSupervisor {
                     crate::win_tray::imp::wake_launcher_window();
                 }
                 Err(e) => {
+                    stop_icon.store(true, Ordering::Relaxed);
+                    if let Ok(mut sp) = shared_pid.lock() {
+                        *sp = None;
+                    }
                     let _icon_guard = icon_thread.join();
+                    crate::win_opt::clear_active_power_plan();
+                    drop(power_guard);
                     let _ = tx.send(RunnerEvent::Crashed(-1, format!("Fallo durante ejecución: {}", e)));
                     crate::win_tray::imp::wake_launcher_window();
                 }
@@ -624,5 +720,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_extra_args_and_double_launch_guard() {
+        assert_eq!(
+            parse_extra_args(r#"-D "C:\My Games\Pokemon" --flag 'a b' simple"#),
+            vec!["-D", r"C:\My Games\Pokemon", "--flag", "a b", "simple"]
+        );
+
+        let mut sup = EngineSupervisor::new();
+        sup.status = RunnerStatus::Running {
+            pid: 99999,
+            started_at: Instant::now(),
+        };
+        let cfg = LauncherConfig::default();
+        let err = sup.launch(&cfg).unwrap_err();
+        assert!(err.contains("ejecución") || err.contains("iniciándose"));
     }
 }

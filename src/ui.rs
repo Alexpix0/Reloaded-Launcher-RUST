@@ -1,6 +1,7 @@
 use crate::cache::AssetCache;
-use crate::config::{FpsMode, LauncherConfig, ProcessPriority, RendererBackend, ThemePreset};
+use crate::config::{ControllerModel, FpsMode, LauncherConfig, ProcessPriority, RendererBackend, ThemePreset};
 use crate::controls::{self, ControlBinding, GamepadMonitor, VALID_TARGET_KEYS};
+use crate::gamepad_visual::{capture_any_hotkey_name, resolve_visual_kind, GamepadVisualState, VisualControllerKind};
 use crate::importer::{GameImporter, ImportProgress};
 use crate::lan_server::{self, DiscoveredLanRoom, LanServerHandle, LocalIpEntry, DEFAULT_LAN_PORT};
 use crate::mods_manager::{CustomModInfo, ModsManager};
@@ -88,6 +89,7 @@ enum PendingConfirm {
         slot: u16,
     },
     ResetSettings,
+    ExitDuringImport,
 }
 
 struct ToastNotification {
@@ -102,7 +104,11 @@ pub struct LauncherApp {
     stats: LauncherStats,
     supervisor: EngineSupervisor,
     tray: SystemTray,
+    hidden_to_tray: bool,
+    force_exit: bool,
     gamepad_monitor: Option<GamepadMonitor>,
+    gamepad_visual: GamepadVisualState,
+    listening_hotkey: Option<u8>,
     control_bindings: Vec<ControlBinding>,
     cached_game_ok: bool,
     cached_game_exe: Option<PathBuf>,
@@ -146,6 +152,17 @@ pub struct LauncherApp {
     recorded_bin_pack: bool,
     sprite_pack_state: Arc<Mutex<SpritePackProgress>>,
     cached_pkmn_count: usize,
+    lan_op_running: Arc<std::sync::atomic::AtomicBool>,
+    async_ui_result: Arc<Mutex<Option<(String, bool, bool)>>>,
+    lan_discovery_running: Arc<std::sync::atomic::AtomicBool>,
+    lan_discovery_pending: Arc<Mutex<Option<Vec<DiscoveredLanRoom>>>>,
+    net_probe_running: Arc<std::sync::atomic::AtomicBool>,
+    net_probe_pending: Arc<Mutex<Option<(String, bool)>>>,
+    cached_trainer_snapshot: Option<(u16, crate::trainer_card::TrainerSnapshot, Instant)>,
+    cached_local_archives: Vec<PathBuf>,
+    last_archives_scan: Option<Instant>,
+    config_dirty_since: Option<Instant>,
+    stats_dirty_since: Option<Instant>,
 }
 
 impl LauncherApp {
@@ -177,10 +194,7 @@ impl LauncherApp {
         let (cached_game_ok, cached_game_exe) = GameImporter::check_game_folder(&config.game_path);
         let cached_runner_found = EngineSupervisor::select_runner_for_config(&config).is_some();
         let hw_info = win_opt::probe_hardware();
-        let bin_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("bin")))
-            .unwrap_or_else(|| PathBuf::from("bin"));
+        let bin_dir = crate::paths::AppPaths::get().default_bin_dir();
         let bin_integrity = cache.verify_bin_hashes_offline(&bin_dir);
         let cached_pkmn_count = pkmn_sprites::count_cached_base_sprites(&pkmn_sprites::sprites_root_dir());
 
@@ -190,7 +204,11 @@ impl LauncherApp {
             stats,
             supervisor: EngineSupervisor::new(),
             tray,
+            hidden_to_tray: false,
+            force_exit: false,
             gamepad_monitor: None,
+            gamepad_visual: GamepadVisualState::default(),
+            listening_hotkey: None,
             control_bindings,
             cached_game_ok,
             cached_game_exe,
@@ -234,6 +252,17 @@ impl LauncherApp {
             recorded_bin_pack: false,
             sprite_pack_state: Arc::new(Mutex::new(SpritePackProgress::default())),
             cached_pkmn_count,
+            lan_op_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            async_ui_result: Arc::new(Mutex::new(None)),
+            lan_discovery_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lan_discovery_pending: Arc::new(Mutex::new(None)),
+            net_probe_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            net_probe_pending: Arc::new(Mutex::new(None)),
+            cached_trainer_snapshot: None,
+            cached_local_archives: Vec::new(),
+            last_archives_scan: None,
+            config_dirty_since: None,
+            stats_dirty_since: None,
         }
     }
 
@@ -301,11 +330,81 @@ impl LauncherApp {
         self.backups = SaveManager::scan_backups(&self.config.backups_dir);
         self.custom_mods = ModsManager::scan_custom_mods(&self.config.game_path);
         self.sprite_cache.clear();
+        self.cached_trainer_snapshot = None;
+        self.last_archives_scan = None;
         let (ok, exe) = GameImporter::check_game_folder(&self.config.game_path);
         self.cached_game_ok = ok;
         self.cached_game_exe = exe;
         self.cached_runner_found = EngineSupervisor::select_runner_for_config(&self.config).is_some();
         self.last_fs_probe = Instant::now();
+    }
+
+    fn get_cached_trainer_snapshot(&mut self, slot: u16) -> crate::trainer_card::TrainerSnapshot {
+        let valid = self
+            .cached_trainer_snapshot
+            .as_ref()
+            .map(|(s, _, at)| *s == slot && at.elapsed().as_secs_f32() < 2.0)
+            .unwrap_or(false);
+        if !valid {
+            let snap = TrainerSnapshot::load_for_slot(&self.config.game_path, slot);
+            self.cached_trainer_snapshot = Some((slot, snap, Instant::now()));
+        }
+        self.cached_trainer_snapshot
+            .as_ref()
+            .expect("snapshot cache initialized")
+            .1
+            .clone()
+    }
+
+    fn get_cached_local_archives(&mut self) -> Vec<PathBuf> {
+        let expired = self
+            .last_archives_scan
+            .map(|t| t.elapsed().as_secs_f32() >= 2.0)
+            .unwrap_or(true);
+        if expired {
+            self.cached_local_archives = std::fs::read_dir(".")
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.extension().map_or(false, |ext| {
+                                ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("7z")
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.last_archives_scan = Some(Instant::now());
+        }
+        self.cached_local_archives.clone()
+    }
+
+    fn mark_config_dirty(&mut self) {
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    fn flush_dirty_persistence(&mut self, force: bool) {
+        let debounce = std::time::Duration::from_millis(400);
+        if let Some(since) = self.config_dirty_since {
+            if force || since.elapsed() >= debounce {
+                if let Err(e) = self.config.save() {
+                    crate::logger::log_warn(&format!("Error guardando config: {}", e));
+                }
+                self.config_dirty_since = None;
+            }
+        }
+        if let Some(since) = self.stats_dirty_since {
+            if force || since.elapsed() >= debounce {
+                if let Err(e) = self.stats.save() {
+                    crate::logger::log_warn(&format!("Error guardando stats: {}", e));
+                }
+                self.stats_dirty_since = None;
+            }
+        }
+    }
+
+    fn parse_valid_port(raw: &str) -> Option<u16> {
+        raw.trim().parse::<u16>().ok().filter(|&p| p > 0)
     }
 
     fn cached_fs_status(&mut self) -> (bool, Option<PathBuf>, bool) {
@@ -347,6 +446,7 @@ impl LauncherApp {
     }
 
     fn launch_game(&mut self) {
+        self.flush_dirty_persistence(true);
         if self.config.auto_backup_saves {
             let results = SaveManager::backup_all_active_saves(&self.config.game_path, &self.config.backups_dir);
             let ok_count = results.iter().filter(|r| r.is_ok()).count();
@@ -380,6 +480,7 @@ impl LauncherApp {
         let _ = ModsManager::sync_with_config(&self.config);
         match self.supervisor.launch(&self.config) {
             Ok(()) => {
+                crate::logger::log_info("OpenGMK lanzado correctamente");
                 append_audit_log(&self.config.backups_dir, "Lanzado OpenGMK");
                 let launch_msg = if !self.config.online.enabled {
                     "Abriendo juego directo (Modo Offline)."
@@ -391,6 +492,7 @@ impl LauncherApp {
                 self.notify(launch_msg, false);
             }
             Err(e) => {
+                crate::logger::log_error(&format!("Fallo pre-lanzamiento: {}", e));
                 append_audit_log(&self.config.backups_dir, &format!("Error al lanzar: {}", e));
                 self.notify(format!("Verificación pre-lanzamiento: {}", e), true);
             }
@@ -505,6 +607,51 @@ impl LauncherApp {
         }
     }
 
+    fn spawn_lan_discovery(&mut self) {
+        if self
+            .lan_discovery_running
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let flag = Arc::clone(&self.lan_discovery_running);
+        let pending = Arc::clone(&self.lan_discovery_pending);
+        std::thread::spawn(move || {
+            let rooms = lan_server::discover_lan_rooms(450);
+            if let Ok(mut g) = pending.lock() {
+                *g = Some(rooms);
+            }
+            flag.store(false, std::sync::atomic::Ordering::Release);
+            crate::win_tray::imp::wake_launcher_window();
+        });
+    }
+
+    fn spawn_lan_task<F>(&mut self, start_msg: &str, work: F)
+    where
+        F: FnOnce() -> (String, bool, bool) + Send + 'static,
+    {
+        if self
+            .lan_op_running
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .is_err()
+        {
+            self.notify("Ya hay una operación LAN en curso...", false);
+            return;
+        }
+        self.notify(start_msg, false);
+        let flag = Arc::clone(&self.lan_op_running);
+        let out = Arc::clone(&self.async_ui_result);
+        std::thread::spawn(move || {
+            let res = work();
+            if let Ok(mut g) = out.lock() {
+                *g = Some(res);
+            }
+            flag.store(false, std::sync::atomic::Ordering::Release);
+            crate::win_tray::imp::wake_launcher_window();
+        });
+    }
+
     fn create_desktop_shortcut(&mut self, direct_play: bool) {
         #[cfg(windows)]
         {
@@ -513,9 +660,14 @@ impl LauncherApp {
                 self.notify("No se pudo resolver la ruta del ejecutable.", true);
                 return;
             };
+            let clean_path = |p: &std::path::Path| -> String {
+                p.to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .replace('\'', "''")
+            };
             let work_dir = exe_path
                 .parent()
-                .map(|p| p.to_string_lossy().to_string())
+                .map(|p| clean_path(p))
                 .unwrap_or_else(|| ".".to_string());
 
             let (shortcut_name, args, icon_path) = if direct_play {
@@ -530,37 +682,47 @@ impl LauncherApp {
 
             let script = format!(
                 "$ws = New-Object -ComObject WScript.Shell; \
-                 $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\{}'); \
+                 $s = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) '{}')); \
                  $s.TargetPath = '{}'; \
                  $s.Arguments = '{}'; \
                  $s.WorkingDirectory = '{}'; \
                  $s.IconLocation = '{},0'; \
                  $s.Description = 'Pokemon Reloaded (OpenGMK 64-bit)'; \
                  $s.Save()",
-                shortcut_name,
-                exe_path.to_string_lossy().replace('\'', "''"),
+                shortcut_name.replace('\'', "''"),
+                clean_path(&exe_path),
                 args,
-                work_dir.replace('\'', "''"),
-                icon_path
-                    .to_string_lossy()
-                    .trim_start_matches(r"\\?\")
-                    .replace('\'', "''")
+                work_dir,
+                clean_path(&icon_path)
             );
-            let res = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", &script])
-                .creation_flags(0x08000000)
-                .status();
-            match res {
-                Ok(st) if st.success() => self.notify(
-                    if direct_play {
-                        "Acceso 'Pokemon Reloaded' (inicio directo + icono original) creado."
-                    } else {
-                        "Acceso directo del Launcher creado en el Escritorio."
-                    },
-                    false,
-                ),
-                _ => self.notify("No se pudo crear el acceso directo en el Escritorio.", true),
-            }
+            let out_slot = Arc::clone(&self.async_ui_result);
+            self.notify("Creando acceso directo en el Escritorio...", false);
+            std::thread::spawn(move || {
+                let res = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &script])
+                    .creation_flags(0x08000000)
+                    .status();
+                let msg = match res {
+                    Ok(st) if st.success() => (
+                        if direct_play {
+                            "Acceso 'Pokemon Reloaded' (inicio directo + icono original) creado.".to_string()
+                        } else {
+                            "Acceso directo del Launcher creado en el Escritorio.".to_string()
+                        },
+                        false,
+                        false,
+                    ),
+                    _ => (
+                        "No se pudo crear el acceso directo en el Escritorio.".to_string(),
+                        true,
+                        false,
+                    ),
+                };
+                if let Ok(mut g) = out_slot.lock() {
+                    *g = Some(msg);
+                }
+                crate::win_tray::imp::wake_launcher_window();
+            });
         }
     }
 }
@@ -582,9 +744,12 @@ impl eframe::App for LauncherApp {
         // 0. Acciones de bandeja del sistema (System Tray ^)
         let (game_ok, _game_exe, runner_found) = self.cached_fs_status();
         let is_running_now = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
+        self.tray.set_game_running(is_running_now);
         for tray_act in self.tray.poll_actions() {
             match tray_act {
                 TrayAction::ShowLauncher => {
+                    self.hidden_to_tray = false;
+                    self.tray.set_icon_visible(false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -593,6 +758,8 @@ impl eframe::App for LauncherApp {
                     if !is_running_now && game_ok && runner_found {
                         self.launch_game();
                     } else {
+                        self.hidden_to_tray = false;
+                        self.tray.set_icon_visible(false);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -601,8 +768,25 @@ impl eframe::App for LauncherApp {
                     let _ = self.supervisor.terminate_running();
                 }
                 TrayAction::ExitLauncher => {
+                    self.force_exit = true;
+                    self.tray.set_icon_visible(false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+            }
+        }
+
+        // 0b. Interceptar cierre (× / Alt+F4): proteger extracción activa y gestionar bandeja
+        let os_close_req = ctx.input(|i| i.viewport().close_requested());
+        if os_close_req && !self.force_exit {
+            if self.async_import.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending_confirm = Some(PendingConfirm::ExitDuringImport);
+            } else if self.config.minimize_to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hidden_to_tray = true;
+                self.tray.set_icon_visible(true);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                crate::win_tray::imp::trim_working_set();
             }
         }
 
@@ -610,11 +794,13 @@ impl eframe::App for LauncherApp {
         for event in self.supervisor.poll_events() {
             match event {
                 RunnerEvent::Started(pid) => {
+                    crate::logger::log_info(&format!("OpenGMK iniciado PID {}", pid));
                     append_audit_log(&self.config.backups_dir, &format!("OpenGMK iniciado PID {}", pid));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     crate::win_tray::imp::trim_working_set();
                 }
                 RunnerEvent::Exited(code, dur) => {
+                    crate::logger::log_info(&format!("OpenGMK exited code={} secs={}", code, dur.as_secs()));
                     self.stats.record_session(dur.as_secs());
                     self.refresh_all();
                     // Verificación post-sesión de archivos vacíos/corruptos
@@ -628,13 +814,20 @@ impl eframe::App for LauncherApp {
                         &self.config.backups_dir,
                         &format!("Sesión finalizada code={} ({}s)", code, dur.as_secs()),
                     );
+                    self.hidden_to_tray = false;
+                    self.tray.set_icon_visible(false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 RunnerEvent::Crashed(code, _) => {
+                    crate::logger::log_error(&format!("OpenGMK crash code={}", code));
                     self.refresh_all();
                     append_audit_log(&self.config.backups_dir, &format!("OpenGMK crash code={}", code));
+                    self.hidden_to_tray = false;
+                    self.tray.set_icon_visible(false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.notify(format!("OpenGMK cerró con código {}.", code), true);
                 }
@@ -684,6 +877,37 @@ impl eframe::App for LauncherApp {
             }
         }
 
+        // 2d. Resultados de tareas en segundo plano (LAN, Firewall, Acceso Directo, Latencia TCP)
+        let ui_res = self.async_ui_result.lock().ok().and_then(|mut g| g.take());
+        if let Some((msg, is_err, needs_refresh)) = ui_res {
+            if needs_refresh {
+                self.refresh_all();
+            }
+            self.notify(msg, is_err);
+        }
+        let discovered = self.lan_discovery_pending.lock().ok().and_then(|mut g| g.take());
+        if let Some(rooms) = discovered {
+            self.discovered_rooms = rooms;
+            if self.discovered_rooms.is_empty() {
+                self.notify("No se detectaron salas LAN activas en el Wi-Fi.", false);
+            } else {
+                self.notify(
+                    format!("{} sala(s) LAN encontrada(s).", self.discovered_rooms.len()),
+                    false,
+                );
+            }
+        }
+        let probe_res = self.net_probe_pending.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = probe_res {
+            self.net_probe_result = Some(res);
+        }
+        if self.lan_op_running.load(std::sync::atomic::Ordering::Relaxed)
+            || self.lan_discovery_running.load(std::sync::atomic::Ordering::Relaxed)
+            || self.net_probe_running.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+
         // 3. Animación de giro del emblema al hacer clic
         let now_sec = ctx.input(|i| i.time);
         if now_sec < self.emblem_spin_until {
@@ -706,14 +930,16 @@ impl eframe::App for LauncherApp {
             }
         }
 
-        // 5. Atajos de teclado globales
+        // 5. Atajos de teclado globales (evaluar wants_keyboard_input FUERA de ctx.input para no causar deadlock)
         let is_running = matches!(self.supervisor.status(), RunnerStatus::Running { .. } | RunnerStatus::Starting);
+        let wants_kbd = ctx.wants_keyboard_input();
 
         ctx.input(|i| {
             if i.key_pressed(Key::Escape) {
                 self.pending_confirm = None;
                 self.show_type_chart = false;
                 self.toast = None;
+                self.listening_hotkey = None;
             }
             if i.key_pressed(Key::F5) {
                 self.refresh_all();
@@ -743,6 +969,16 @@ impl eframe::App for LauncherApp {
                 } else if i.key_pressed(Key::Enter) && !is_running && game_ok && runner_found {
                     self.launch_game();
                 }
+            } else if self.current_tab == Tab::Play
+                && !wants_kbd
+                && !self.show_type_chart
+                && self.pending_confirm.is_none()
+                && i.key_pressed(Key::Enter)
+                && !is_running
+                && game_ok
+                && runner_found
+            {
+                self.launch_game();
             }
         });
 
@@ -785,30 +1021,36 @@ impl eframe::App for LauncherApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if window_control_button(ui, WindowControlKind::Close, is_maximized)
-                            .on_hover_text("Cerrar")
+                        if window_control_button(ui, WindowControlKind::Close, is_maximized, &palette)
+                            .on_hover_text(if self.config.minimize_to_tray { "Ocultar en bandeja (^)" } else { "Cerrar" })
                             .clicked()
                         {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            if self.async_import.is_some() {
+                                self.pending_confirm = Some(PendingConfirm::ExitDuringImport);
+                            } else if self.config.minimize_to_tray && !self.force_exit {
+                                self.hidden_to_tray = true;
+                                self.tray.set_icon_visible(true);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                                crate::win_tray::imp::trim_working_set();
+                            } else {
+                                self.force_exit = true;
+                                self.tray.set_icon_visible(false);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         }
                         ui.add_space(2.0);
-                        if window_control_button(ui, WindowControlKind::Maximize, is_maximized)
+                        if window_control_button(ui, WindowControlKind::Maximize, is_maximized, &palette)
                             .on_hover_text(if is_maximized { "Restaurar" } else { "Maximizar" })
                             .clicked()
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                         }
                         ui.add_space(2.0);
-                        if window_control_button(ui, WindowControlKind::Minimize, is_maximized)
-                            .on_hover_text(if self.config.minimize_to_tray { "Ocultar en bandeja (^)" } else { "Minimizar" })
+                        if window_control_button(ui, WindowControlKind::Minimize, is_maximized, &palette)
+                            .on_hover_text("Minimizar")
                             .clicked()
                         {
-                            if self.config.minimize_to_tray {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                                crate::win_tray::imp::trim_working_set();
-                            } else {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                            }
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                     });
                 });
@@ -981,11 +1223,9 @@ impl eframe::App for LauncherApp {
             .map(|t| (t.message.clone(), t.is_error, t.created_at.elapsed().as_secs_f32()));
         if let Some((msg, is_error, elapsed)) = toast_snapshot {
             let remain_frac = (1.0 - elapsed / 4.5).clamp(0.0, 1.0);
-            let (bg, border, fg) = if is_error {
-                (Color32::from_rgb(56, 20, 26), Color32::from_rgb(180, 48, 58), palette.accent_red)
-            } else {
-                (Color32::from_rgb(18, 42, 34), Color32::from_rgb(40, 128, 84), palette.accent_green)
-            };
+            let fg = if is_error { palette.accent_red } else { palette.accent_green };
+            let bg = crate::ui_widgets::lerp_color(palette.bg_card, fg, 0.14);
+            let border = crate::ui_widgets::lerp_color(palette.border_subtle, fg, 0.65);
 
             egui::Area::new(egui::Id::new("floating_toast"))
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
@@ -1021,6 +1261,23 @@ impl eframe::App for LauncherApp {
         if self.show_type_chart {
             self.render_type_chart_modal(ctx, &palette);
         }
+
+        // 13. Persistir cambios acumulados con debounce (400 ms)
+        self.flush_dirty_persistence(false);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_dirty_persistence(true);
+        if let Some(srv) = self.lan_server.take() {
+            srv.stop();
+        }
+        if let Some(arc) = &self.async_import {
+            if let Ok(g) = arc.lock() {
+                g.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        crate::win_opt::restore_active_power_plan_on_exit();
+        crate::logger::log_info("Launcher cerrado limpiamente");
     }
 }
 
@@ -1150,10 +1407,10 @@ impl LauncherApp {
             .or_else(|| sorted_saves.first().cloned());
 
         let wide_play = ui.available_width() >= 640.0;
-        let card_min_h = (ui.available_height() - 106.0).clamp(260.0, 380.0);
+        let card_min_h = (ui.available_height() - 102.0).clamp(320.0, 384.0);
         let col_count = if wide_play { 2 } else { 1 };
         ui.columns(col_count, |cols| {
-            // Columna Izquierda: Ficha Viva de Entrenador (.gif pausado + 6 Pokémon saltando + última ranura)
+            // Columna Izquierda: Ficha Viva de Entrenador (retrato grande + cuadrícula 3x2 de equipo)
             Self::card_frame(p).show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
                 if wide_play {
@@ -1169,11 +1426,13 @@ impl LauncherApp {
                             if ui.small_button("▶").on_hover_text("Siguiente ranura").clicked() {
                                 let next = (idx + 1) % sorted_saves.len();
                                 self.selected_card_slot = Some(sorted_saves[next].slot);
+                                self.cached_trainer_snapshot = None;
                                 self.sprite_cache.reset_play_once();
                             }
                             if ui.small_button("◀").on_hover_text("Ranura anterior").clicked() {
                                 let prev = if idx == 0 { sorted_saves.len() - 1 } else { idx - 1 };
                                 self.selected_card_slot = Some(sorted_saves[prev].slot);
+                                self.cached_trainer_snapshot = None;
                                 self.sprite_cache.reset_play_once();
                             }
                             ui.label(RichText::new(format!("Ranura #{}", cur_slot)).size(11.0).color(p.text_muted));
@@ -1189,22 +1448,22 @@ impl LauncherApp {
                         .get(&save.slot)
                         .map(|h| h != &save.digest_hex)
                         .unwrap_or(true);
-                    let snap = TrainerSnapshot::load_for_slot(&self.config.game_path, save.slot);
+                    let snap = self.get_cached_trainer_snapshot(save.slot);
                     let now_t = ui.ctx().input(|i| i.time);
 
                     ui.horizontal(|ui| {
-                        // Avatar del entrenador (.gif reproducido UNA vez y pausado en el último frame, o .png vivo)
-                        let avatar_size = Vec2::new(68.0, 68.0);
+                        // Avatar grande del entrenador a la izquierda (.gif pausado en último frame o .png vivo)
+                        let avatar_size = Vec2::new(108.0, 108.0);
                         let (av_rect, av_resp) = ui.allocate_exact_size(avatar_size, egui::Sense::hover());
                         if ui.is_rect_visible(av_rect) {
-                            ui.painter().rect_filled(av_rect, 10.0, p.bg_control);
-                            ui.painter().rect_stroke(av_rect, 10.0, Stroke::new(1.2_f32, p.border_subtle));
+                            ui.painter().rect_filled(av_rect, 12.0, p.bg_control);
+                            ui.painter().rect_stroke(av_rect, 12.0, Stroke::new(1.4_f32, p.accent_secondary.gamma_multiply(0.55)));
                         }
                         if let Some(ref sp_path) = snap.trainer_sprite_path {
                             if let Some((tex_id, sz, anim_on)) =
                                 self.sprite_cache.get_texture(ui.ctx(), sp_path, now_t, false)
                             {
-                                let inner = av_rect.shrink(4.0);
+                                let inner = av_rect.shrink(6.0);
                                 let aspect = (sz[0] as f32).max(1.0) / (sz[1] as f32).max(1.0);
                                 let draw_sz = if aspect >= 1.0 {
                                     Vec2::new(inner.width(), (inner.width() / aspect).min(inner.height()))
@@ -1224,22 +1483,22 @@ impl LauncherApp {
                             }
                         } else {
                             let c = av_rect.center();
-                            ui.painter().circle_stroke(c, 16.0, Stroke::new(1.5_f32, p.border_subtle));
+                            ui.painter().circle_stroke(c, 24.0, Stroke::new(1.6_f32, p.border_subtle));
                             ui.painter().text(
                                 c,
                                 egui::Align2::CENTER_CENTER,
                                 format!("#{}", save.slot),
-                                egui::FontId::proportional(15.0),
+                                egui::FontId::proportional(20.0),
                                 p.accent_secondary,
                             );
                             av_resp.on_hover_text("Inicia esta partida una vez para capturar el sprite real de tu entrenador.");
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 status_dot(ui, p.accent_secondary);
-                                ui.label(RichText::new(&snap.trainer_name).size(16.5).color(p.text_primary).strong());
+                                ui.label(RichText::new(&snap.trainer_name).size(18.0).color(p.text_primary).strong());
                                 badge_chip(ui, &format!("Ranura #{}", save.slot), p.accent_secondary, p);
                                 if unsaved_changes {
                                     badge_chip(ui, "Sin copia", p.accent_primary, p);
@@ -1268,11 +1527,35 @@ impl LauncherApp {
                                 .size(11.5)
                                 .color(p.text_muted),
                             );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if action_pill_button(ui, "Respaldar", false, p).clicked() {
+                                    match SaveManager::create_automatic_backup(&save.path, &self.config.backups_dir) {
+                                        Ok(bk) => {
+                                            self.stats.last_known_save_hashes.insert(save.slot, save.digest_hex.clone());
+                                            let _ = self.stats.save();
+                                            self.backups = SaveManager::scan_backups(&self.config.backups_dir);
+                                            self.notify(format!("Backup creado: {}", bk.file_name().unwrap_or_default().to_string_lossy()), false);
+                                        }
+                                        Err(e) => self.notify(format!("Error en respaldo: {}", e), true),
+                                    }
+                                }
+                                if action_pill_button(ui, "Partidas", false, p).clicked() {
+                                    self.switch_tab(Tab::Saves);
+                                }
+                                if self.cached_pkmn_count < pkmn_sprites::MAX_DEX_ID as usize {
+                                    let label = format!("Sprites {}/1025", self.cached_pkmn_count);
+                                    if action_pill_button(ui, &label, false, p).clicked() {
+                                        pkmn_sprites::start_bulk_download_1025(Arc::clone(&self.sprite_pack_state));
+                                        self.switch_tab(Tab::Files);
+                                    }
+                                }
+                            });
                         });
                     });
 
-                    // Fila ampliada con los 6 Pokémon del equipo (saltando estilo clásico + caché 1..=1025 propio)
-                    ui.add_space(12.0);
+                    // Cuadrícula 3x2 (3 arriba + 3 abajo = 6) para mostrar los Pokémon mucho más grandes
+                    ui.add_space(10.0);
                     let data_dir = if self.config.game_path.is_file() {
                         self.config.game_path.parent().unwrap_or(self.config.game_path.as_path()).join("data")
                     } else {
@@ -1283,60 +1566,92 @@ impl LauncherApp {
                         pkmn_sprites::ensure_party_sprites_async(&pairs);
 
                         let avail_w = ui.available_width();
-                        let slot_w = ((avail_w - 25.0) / 6.0).clamp(44.0, 62.0);
-                        ui.horizontal(|ui| {
-                            for (idx, mon) in snap.party.iter().take(6).enumerate() {
-                                let slot_sz = Vec2::new(slot_w, 56.0);
-                                let (r, resp) = ui.allocate_exact_size(slot_sz, egui::Sense::hover());
-                                if ui.is_rect_visible(r) {
-                                    let brd_col = if mon.shiny { p.accent_primary } else { p.border_subtle };
-                                    ui.painter().rect_filled(r, 8.0, p.bg_control);
-                                    ui.painter().rect_stroke(r, 8.0, Stroke::new(1.1_f32, brd_col));
-                                }
-                                // Pequeño salto estilo RPG Pokémon alternado entre compañeros
-                                let beat = ((now_t * 3.4 + (idx as f64) * 0.35) % 1.0) < 0.45;
-                                let hop_y = if beat { -2.5 } else { 0.5 };
-                                if let Some(pk_path) = resolve_pokemon_sprite(&data_dir, mon.species, mon.shiny) {
-                                    if let Some((tid, _, _)) =
-                                        self.sprite_cache.get_texture(ui.ctx(), &pk_path, now_t, true)
-                                    {
-                                        let img_sz = (slot_w - 10.0).min(38.0);
-                                        let img_r = Rect::from_center_size(
-                                            Pos2::new(r.center().x, r.top() + 21.0 + hop_y),
-                                            Vec2::splat(img_sz),
-                                        );
-                                        ui.painter().image(
-                                            tid,
-                                            img_r,
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                            Color32::WHITE,
-                                        );
+                        let col_gap = 8.0;
+                        let slot_w = ((avail_w - col_gap * 2.0) / 3.0).clamp(84.0, 175.0);
+                        let slot_h = 72.0;
+
+                        for row in 0..2 {
+                            if row == 1 {
+                                ui.add_space(6.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                for col in 0..3 {
+                                    let idx = row * 3 + col;
+                                    let slot_sz = Vec2::new(slot_w, slot_h);
+                                    let (r, resp) = ui.allocate_exact_size(slot_sz, egui::Sense::hover());
+
+                                    if let Some(mon) = snap.party.get(idx) {
+                                        if ui.is_rect_visible(r) {
+                                            let brd_col = if mon.shiny { p.accent_primary } else { p.border_subtle };
+                                            ui.painter().rect_filled(r, 10.0, p.bg_control);
+                                            ui.painter().rect_stroke(r, 10.0, Stroke::new(1.2_f32, brd_col));
+                                            ui.painter().text(
+                                                Pos2::new(r.left() + 8.0, r.top() + 8.0),
+                                                egui::Align2::LEFT_TOP,
+                                                format!("#{}", mon.species),
+                                                egui::FontId::proportional(9.5),
+                                                p.text_muted,
+                                            );
+                                            if mon.shiny {
+                                                ui.painter().text(
+                                                    Pos2::new(r.right() - 8.0, r.top() + 8.0),
+                                                    egui::Align2::RIGHT_TOP,
+                                                    "★",
+                                                    egui::FontId::proportional(11.0),
+                                                    p.accent_primary,
+                                                );
+                                            }
+                                        }
+                                        let beat = ((now_t * 3.4 + (idx as f64) * 0.35) % 1.0) < 0.45;
+                                        let hop_y = if beat { -2.5 } else { 0.5 };
+                                        if let Some(pk_path) = resolve_pokemon_sprite(&data_dir, mon.species, mon.shiny) {
+                                            if let Some((tid, _, _)) =
+                                                self.sprite_cache.get_texture(ui.ctx(), &pk_path, now_t, true)
+                                            {
+                                                let img_sz = (slot_h - 18.0).min(slot_w - 18.0).min(56.0);
+                                                let img_r = Rect::from_center_size(
+                                                    Pos2::new(r.center().x, r.top() + 28.0 + hop_y),
+                                                    Vec2::splat(img_sz),
+                                                );
+                                                ui.painter().image(
+                                                    tid,
+                                                    img_r,
+                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                        }
+                                        if mon.level > 0 {
+                                            ui.painter().text(
+                                                Pos2::new(r.center().x, r.bottom() - 9.0),
+                                                egui::Align2::CENTER_CENTER,
+                                                format!("Nv. {}", mon.level),
+                                                egui::FontId::proportional(10.5),
+                                                if mon.shiny { p.accent_primary } else { p.text_primary },
+                                            );
+                                        }
+                                        resp.on_hover_text(format!(
+                                            "Especie #{}{}  •  Nivel {}",
+                                            mon.species,
+                                            if mon.shiny { " ★ Shiny" } else { "" },
+                                            mon.level.max(1)
+                                        ));
+                                    } else if ui.is_rect_visible(r) {
+                                        ui.painter().rect_filled(r, 10.0, p.bg_control.gamma_multiply(0.55));
+                                        ui.painter().rect_stroke(r, 10.0, Stroke::new(1.0_f32, p.border_subtle.gamma_multiply(0.5)));
+                                        ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.0_f32, p.border_subtle.gamma_multiply(0.45)));
                                     }
                                 }
-                                if mon.level > 0 {
-                                    ui.painter().text(
-                                        Pos2::new(r.center().x, r.bottom() - 8.0),
-                                        egui::Align2::CENTER_CENTER,
-                                        format!("Nv.{}", mon.level),
-                                        egui::FontId::proportional(9.5),
-                                        if mon.shiny { p.accent_primary } else { p.text_muted },
-                                    );
-                                }
-                                resp.on_hover_text(format!(
-                                    "Especie #{}{}  •  Nivel {}",
-                                    mon.species,
-                                    if mon.shiny { " ★ Shiny" } else { "" },
-                                    mon.level.max(1)
-                                ));
-                            }
-                        });
+                            });
+                        }
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(85));
                     } else {
                         egui::Frame::none()
                             .fill(p.bg_control)
                             .stroke(Stroke::new(1.0_f32, p.border_subtle))
                             .rounding(egui::Rounding::same(8.0))
-                            .inner_margin(egui::Margin::symmetric(12.0, 14.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 16.0))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
@@ -1346,31 +1661,6 @@ impl LauncherApp {
                                 );
                             });
                     }
-
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if action_pill_button(ui, "Respaldar", false, p).clicked() {
-                            match SaveManager::create_automatic_backup(&save.path, &self.config.backups_dir) {
-                                Ok(bk) => {
-                                    self.stats.last_known_save_hashes.insert(save.slot, save.digest_hex.clone());
-                                    let _ = self.stats.save();
-                                    self.backups = SaveManager::scan_backups(&self.config.backups_dir);
-                                    self.notify(format!("Backup creado: {}", bk.file_name().unwrap_or_default().to_string_lossy()), false);
-                                }
-                                Err(e) => self.notify(format!("Error en respaldo: {}", e), true),
-                            }
-                        }
-                        if action_pill_button(ui, "Partidas", false, p).clicked() {
-                            self.switch_tab(Tab::Saves);
-                        }
-                        if self.cached_pkmn_count < pkmn_sprites::MAX_DEX_ID as usize {
-                            let label = format!("Sprites 1025 ({}/1025)", self.cached_pkmn_count);
-                            if action_pill_button(ui, &label, false, p).clicked() {
-                                pkmn_sprites::start_bulk_download_1025(Arc::clone(&self.sprite_pack_state));
-                                self.switch_tab(Tab::Files);
-                            }
-                        }
-                    });
                     ui.add_space(8.0);
                 } else {
                     ui.horizontal(|ui| {
@@ -1388,24 +1678,30 @@ impl LauncherApp {
 
                 let play_summary = if self.stats.session_count > 0 {
                     format!(
-                        "Tiempo jugado: {} ({} sesiones)",
+                        "Tiempo jugado: {} ({} ses.)",
                         format_duration(self.stats.total_play_seconds),
                         self.stats.session_count
                     )
                 } else {
-                    "Sin sesiones registradas aún".to_string()
+                    "Sin sesiones aún".to_string()
                 };
-                ui.label(RichText::new(play_summary).size(11.5).color(p.text_muted));
-
                 let net_summary = if let Some(srv) = &self.lan_server {
                     let s = srv.snapshot();
-                    format!("Red: Sala LAN :{} activa ({} jug.)", s.port, s.player_names.len())
+                    format!("Red: Sala LAN :{} ({} jug.)", s.port, s.player_names.len())
                 } else if self.config.online.enabled {
                     format!("Red: {} ({})", self.config.online.protocol, self.config.online.server)
                 } else {
                     "Red: Modo local offline".to_string()
                 };
-                ui.label(RichText::new(net_summary).size(11.5).color(if self.lan_server.is_some() { p.accent_green } else { p.text_muted }));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(play_summary).size(11.0).color(p.text_muted));
+                    ui.label(RichText::new("•").size(11.0).color(p.text_muted));
+                    ui.label(
+                        RichText::new(net_summary)
+                            .size(11.0)
+                            .color(if self.lan_server.is_some() { p.accent_green } else { p.text_muted }),
+                    );
+                });
             });
 
             // Columna Derecha: Pacing y Perfiles Rápidos con controles segmentados amplios
@@ -1551,7 +1847,8 @@ impl LauncherApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if action_pill_button(ui, "Copiar reporte", false, p).clicked() {
                             let full_report = format!(
-                                "Launcher v0.3.0 | ExitCode: {} | Cmd: {}\n\n{}",
+                                "Launcher v{} | ExitCode: {} | Cmd: {}\n\n{}",
+                                env!("CARGO_PKG_VERSION"),
                                 exit_code,
                                 EngineSupervisor::build_command_preview(&self.config),
                                 error_summary
@@ -1779,7 +2076,19 @@ impl LauncherApp {
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let slot = bk.inferred_slot.unwrap_or(self.clone_target_slot).clamp(1, 10);
-                                    if action_pill_button(ui, &format!("Restaurar a #{}", slot), false, p).clicked() {
+                                    let btn_lbl = if bk.inferred_slot.is_some() {
+                                        format!("Restaurar a #{}", slot)
+                                    } else {
+                                        format!("Restaurar en destino #{}", slot)
+                                    };
+                                    if action_pill_button(ui, &btn_lbl, false, p)
+                                        .on_hover_text(if bk.inferred_slot.is_some() {
+                                            "Restaura en su ranura original detectada."
+                                        } else {
+                                            "No se detectó ranura en el nombre; usará la 'Ranura destino' seleccionada arriba."
+                                        })
+                                        .clicked()
+                                    {
                                         self.pending_confirm = Some(PendingConfirm::RestoreBackup {
                                             backup_path: bk.path.clone(),
                                             backup_name: bk.file_name.clone(),
@@ -1818,6 +2127,7 @@ impl LauncherApp {
             ui.add_space(10.0);
 
             if let Some(arc) = &self.async_import {
+                let mut cancel_req = false;
                 if let Ok(guard) = arc.lock() {
                     let (frac, cap) = if guard.total_files > 0 {
                         let f = guard.done_files as f32 / guard.total_files as f32;
@@ -1842,21 +2152,26 @@ impl LauncherApp {
                         )
                     };
                     animated_progress_bar(ui, frac, &cap, p);
+                    ui.add_space(6.0);
+                    let already_canceling = guard.cancel.load(std::sync::atomic::Ordering::Relaxed);
+                    if action_pill_button(
+                        ui,
+                        if already_canceling { "Cancelando..." } else { "Cancelar extracción" },
+                        false,
+                        p,
+                    )
+                    .clicked()
+                        && !already_canceling
+                    {
+                        cancel_req = true;
+                    }
+                    if cancel_req {
+                        guard.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 ui.add_space(10.0);
             } else {
-                let local_archives: Vec<PathBuf> = std::fs::read_dir(".")
-                    .map(|rd| {
-                        rd.filter_map(|e| e.ok())
-                            .map(|e| e.path())
-                            .filter(|p| {
-                                p.extension().map_or(false, |ext| {
-                                    ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("7z")
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let local_archives = self.get_cached_local_archives();
 
                 for arch in local_archives.iter().take(3) {
                     ui.horizontal(|ui| {
@@ -2025,12 +2340,20 @@ impl LauncherApp {
             if prog.running {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
                 let frac = (prog.done as f32 / (prog.total.max(1) as f32)).clamp(0.0, 1.0);
-                animated_progress_bar(
-                    ui,
-                    frac,
-                    &format!("Descargando {}/{} sprites Pokémon ({:.0}%)...", prog.done, prog.total, frac * 100.0),
-                    p,
-                );
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(egui::vec2((ui.available_width() - 96.0).max(160.0), 26.0), |ui| {
+                        animated_progress_bar(
+                            ui,
+                            frac,
+                            &format!("Descargando {}/{} sprites Pokémon ({:.0}%)...", prog.done, prog.total, frac * 100.0),
+                            p,
+                        );
+                    });
+                    if action_pill_button(ui, "Cancelar", false, p).clicked() {
+                        prog.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.notify("Cancelando descarga de sprites...", false);
+                    }
+                });
             } else {
                 if prog.finished_msg.is_some() {
                     self.cached_pkmn_count =
@@ -2126,23 +2449,27 @@ impl LauncherApp {
                         self.config.crt_scanline = 0.20;
                         self.config.crt_vignette = 0.08;
                         self.config.crt_brightness = 1.05;
+                        self.mark_config_dirty();
                     }
                     if action_pill_button(ui, "TV Clásica", false, p).clicked() {
                         self.config.crt_curvature = 0.04;
                         self.config.crt_scanline = 0.35;
                         self.config.crt_vignette = 0.14;
                         self.config.crt_brightness = 1.08;
+                        self.mark_config_dirty();
                     }
                     if action_pill_button(ui, "Arcade", false, p).clicked() {
                         self.config.crt_curvature = 0.07;
                         self.config.crt_scanline = 0.55;
                         self.config.crt_vignette = 0.24;
                         self.config.crt_brightness = 1.12;
+                        self.mark_config_dirty();
                     }
                     if action_pill_button(ui, "Streaming Limpio", false, p).clicked() {
                         self.config.crt_enabled = false;
                         self.config.gb_enabled = false;
                         self.config.fps_mode = FpsMode::Fps60;
+                        self.mark_config_dirty();
                     }
                 });
             }
@@ -2411,7 +2738,9 @@ impl LauncherApp {
             });
 
             ui.add_space(6.0);
-            animated_toggle(ui, &mut self.config.minimize_to_tray, "Minimizar a bandeja del sistema (^)", None, p);
+            if animated_toggle(ui, &mut self.config.minimize_to_tray, "Al cerrar (×), ocultar en bandeja del sistema (^)", None, p) {
+                let _ = self.config.save();
+            }
             animated_toggle(ui, &mut self.config.strict_data_check, "Verificación estricta de integridad (-s)", None, p);
             animated_toggle(ui, &mut self.config.show_console, "Mostrar consola técnica de OpenGMK (debug)", None, p);
             animated_toggle(ui, &mut self.config.remember_window, "Recordar tamaño y última pestaña", None, p);
@@ -2449,46 +2778,286 @@ impl LauncherApp {
     }
 
     fn render_settings_gamepad(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        // Capturar pulsación directa de teclado si el usuario está remapeando en 1 clic
+        if let Some((vk, new_key)) = self.gamepad_visual.poll_captured_key(ui.ctx()) {
+            if let Some(b) = self.control_bindings.iter_mut().find(|b| b.source_vk == vk) {
+                b.target_key = new_key.clone();
+                let lbl = b.label;
+                let _ = controls::save_bindings(&self.config.game_path, &self.control_bindings);
+                self.notify(format!("{} → [{}] guardado en controls.conf", lbl, new_key), false);
+            }
+        }
+
+        // Tarjeta 1: Visor Gráfico Interactivo con Iluminación en Tiempo Real
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "DETECTOR DE MANDOS EN VIVO (GILRS)", p.accent_green);
-            ui.add_space(6.0);
-
-            let monitor = self.gamepad_monitor.get_or_insert_with(GamepadMonitor::new);
             ui.horizontal(|ui| {
-                if monitor.pads.is_empty() {
-                    status_dot(ui, p.accent_primary);
-                    ui.label(RichText::new("No se detectan mandos conectados (Xbox / PS / Genérico).").size(12.5).color(p.text_secondary));
-                } else {
-                    status_dot(ui, p.accent_green);
-                    let names: Vec<&str> = monitor.pads.iter().map(|g| g.name.as_str()).collect();
-                    ui.label(RichText::new(format!("Conectado: {}", names.join(", "))).size(12.5).color(p.text_primary).strong());
-                }
+                section_kicker(ui, "VISOR DE MANDO EN VIVO (XBOX / PS4-5 / SWITCH / GENÉRICO)", p.accent_green);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_pill_button(ui, "Reescanear", false, p).clicked() {
-                        monitor.refresh_pads();
+                        if let Some(m) = self.gamepad_monitor.as_mut() {
+                            m.refresh_pads();
+                        }
                     }
                 });
             });
+            ui.add_space(6.0);
 
-            if !monitor.held_buttons.is_empty() {
+            let (pads_list, sel_idx, resolved_kind, held_str, last_lbl) = {
+                let monitor = self.gamepad_monitor.get_or_insert_with(GamepadMonitor::new);
+                let kind = resolve_visual_kind(self.config.controller_model, monitor, self.gamepad_visual.ps4_variant);
                 let held: Vec<String> = monitor.held_buttons.iter().cloned().collect();
-                ui.label(RichText::new(format!("Botones activos ahora: {}", held.join(" + "))).size(12.0).color(p.accent_secondary).strong());
-            } else if let Some(last) = &monitor.last_event_label {
+                (
+                    monitor.pads.iter().map(|g| g.name.clone()).collect::<Vec<_>>(),
+                    monitor.selected_pad_idx,
+                    kind,
+                    held.join(" + "),
+                    monitor.last_event_label.clone(),
+                )
+            };
+
+            ui.horizontal(|ui| {
+                if pads_list.is_empty() {
+                    status_dot(ui, p.accent_primary);
+                    ui.label(RichText::new("Sin mando conectado (puedes previsualizar y mapear haciendo clic abajo).").size(12.0).color(p.text_secondary));
+                } else {
+                    status_dot(ui, p.accent_green);
+                    let active_name = pads_list.get(sel_idx).cloned().unwrap_or_default();
+                    ui.label(RichText::new(format!("Conectado: {}  •  {}", active_name, resolved_kind.label())).size(12.0).color(p.text_primary).strong());
+                }
+            });
+
+            if pads_list.len() > 1 {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Mando activo:").size(11.5).color(p.text_muted));
+                    for (idx, name) in pads_list.iter().enumerate() {
+                        let short: String = name.chars().take(20).collect();
+                        if action_pill_button(ui, &format!("#{} {}", idx + 1, short), idx == sel_idx, p).clicked() {
+                            if let Some(m) = self.gamepad_monitor.as_mut() {
+                                m.select_pad(idx);
+                            }
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            let cur_model_idx = ControllerModel::ALL
+                .iter()
+                .position(|&m| m == self.config.controller_model)
+                .unwrap_or(0);
+            let labels: Vec<&str> = ControllerModel::ALL.iter().map(|m| m.label()).collect();
+            if let Some(pick) = segmented_control(ui, "ctrl_model_seg", &labels, cur_model_idx, p) {
+                self.config.controller_model = ControllerModel::ALL[pick];
+                let _ = self.config.save();
+            }
+
+            if self.config.controller_model == ControllerModel::PlayStation
+                || matches!(resolved_kind, VisualControllerKind::Ps4 | VisualControllerKind::Ps5)
+            {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Estilo PlayStation:").size(11.5).color(p.text_muted));
+                    let ps_idx = if self.gamepad_visual.ps4_variant { 1 } else { 0 };
+                    if let Some(pick) = segmented_control(ui, "ctrl_ps_ver", &["PS5 DualSense", "PS4 DualShock"], ps_idx, p) {
+                        self.gamepad_visual.ps4_variant = pick == 1;
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                let monitor = self.gamepad_monitor.get_or_insert_with(GamepadMonitor::new);
+                self.gamepad_visual.draw_interactive(ui, resolved_kind, monitor, &self.control_bindings, p);
+            });
+
+            ui.add_space(6.0);
+            if !held_str.is_empty() {
+                ui.label(RichText::new(format!("Botones activos ahora: {}", held_str)).size(12.0).color(p.accent_green).strong());
+            } else if let Some(last) = last_lbl {
                 ui.label(RichText::new(last).size(11.5).color(p.text_muted));
             } else {
-                ui.label(RichText::new("Pulsa cualquier botón de tu mando para probarlo aquí.").size(11.5).color(p.text_muted));
+                ui.label(RichText::new("Pulsa botones, sticks o gatillos de tu mando para iluminarlos; haz clic sobre un botón para reasignarlo.").size(11.5).color(p.text_muted));
+            }
+
+            if let Some(sel_vk) = self.gamepad_visual.selected_vk {
+                if let Some(pos_idx) = self.control_bindings.iter().position(|b| b.source_vk == sel_vk) {
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(p.bg_control)
+                        .stroke(Stroke::new(1.2_f32, p.accent_primary))
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let lbl = self.control_bindings[pos_idx].label;
+                            let cur_k = self.control_bindings[pos_idx].target_key.clone();
+                            ui.horizontal_wrapped(|ui| {
+                                badge_chip(ui, lbl, p.accent_primary, p);
+                                ui.label(
+                                    RichText::new(if self.gamepad_visual.listening_key {
+                                        format!("Actual: [{}]  •  Presiona una tecla en tu teclado o elige abajo:", cur_k)
+                                    } else {
+                                        format!("Asignado a [{}]", cur_k)
+                                    })
+                                    .size(11.5)
+                                    .color(p.text_primary),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for &k in VALID_TARGET_KEYS.iter().take(16) {
+                                    let active = cur_k == k;
+                                    if action_pill_button(ui, k, active, p).clicked() {
+                                        self.control_bindings[pos_idx].target_key = k.to_string();
+                                        self.gamepad_visual.listening_key = false;
+                                        let _ = controls::save_bindings(&self.config.game_path, &self.control_bindings);
+                                        self.notify(format!("{} → [{}] guardado.", lbl, k), false);
+                                    }
+                                }
+                            });
+                        });
+                }
             }
         });
 
         ui.add_space(10.0);
 
+        // Tarjeta 2: Menú Rápido In-Game y Speedhack
+        if let Some(target_kind) = self.listening_hotkey {
+            if let Some(key_name) = capture_any_hotkey_name(ui.ctx()) {
+                self.listening_hotkey = None;
+                if key_name != "ESCAPE" {
+                    if target_kind == 0 {
+                        self.config.quick_menu_key = key_name.clone();
+                        self.notify(format!("Tecla Menú In-Game cambiada a [{}].", key_name), false);
+                    } else {
+                        self.config.turbo_key = key_name.clone();
+                        self.notify(format!("Tecla Speedhack Turbo cambiada a [{}].", key_name), false);
+                    }
+                    let _ = self.config.save();
+                }
+            }
+        }
+
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_kicker(ui, "REASIGNACIÓN PARA OPENGMK (CONTROLS.CONF)", p.accent_secondary);
+            section_kicker(ui, "MENÚ RÁPIDO IN-GAME & SPEEDHACK (OPEN GMK)", p.accent_primary);
             ui.add_space(4.0);
-            ui.label(RichText::new("Configura qué tecla del juego pulsa cada botón del mando (se pasa automáticamente vía OPENGMK_CONTROLS).").size(11.5).color(p.text_muted));
+            ui.label(
+                RichText::new("Abre el menú flotante dentro del juego para activar Speedhack (x2..x10 / custom), cambiar FPS/Shaders al instante o hacer backup rápido (también con Select + Start en mando).")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
             ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Tecla Menú In-Game:").size(12.0).color(p.text_primary));
+                let qm_opts = ["HOME", "F11", "INSERT", "TAB"];
+                if let Some(qm_idx) = qm_opts.iter().position(|&k| k.eq_ignore_ascii_case(&self.config.quick_menu_key)) {
+                    if let Some(pick) = segmented_control(ui, "qm_hotkey_seg", &qm_opts, qm_idx, p) {
+                        self.config.quick_menu_key = qm_opts[pick].to_string();
+                        self.listening_hotkey = None;
+                        let _ = self.config.save();
+                    }
+                } else {
+                    badge_chip(ui, &format!("Personalizada: {}", self.config.quick_menu_key), p.accent_primary, p);
+                }
+                let wait_qm = self.listening_hotkey == Some(0);
+                let btn_lbl = if wait_qm {
+                    "Presiona cualquier tecla... (Esc)"
+                } else {
+                    "Elegir otra tecla"
+                };
+                if action_pill_button(ui, btn_lbl, wait_qm, p).clicked() {
+                    self.listening_hotkey = if wait_qm { None } else { Some(0) };
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Tecla Turbo Directo:").size(12.0).color(p.text_primary));
+                let sp_opts = ["PAGEUP", "F8", "PAGEDOWN", "END"];
+                if let Some(sp_idx) = sp_opts.iter().position(|&k| k.eq_ignore_ascii_case(&self.config.turbo_key)) {
+                    if let Some(pick) = segmented_control(ui, "sp_hotkey_seg", &sp_opts, sp_idx, p) {
+                        self.config.turbo_key = sp_opts[pick].to_string();
+                        self.listening_hotkey = None;
+                        let _ = self.config.save();
+                    }
+                } else {
+                    badge_chip(ui, &format!("Personalizada: {}", self.config.turbo_key), p.accent_primary, p);
+                }
+                let wait_sp = self.listening_hotkey == Some(1);
+                let btn_lbl = if wait_sp {
+                    "Presiona cualquier tecla... (Esc)"
+                } else {
+                    "Elegir otra tecla"
+                };
+                if action_pill_button(ui, btn_lbl, wait_sp, p).clicked() {
+                    self.listening_hotkey = if wait_sp { None } else { Some(1) };
+                }
+            });
+
+            let is_game_fkey = |k: &str| {
+                matches!(
+                    k.to_ascii_uppercase().as_str(),
+                    "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F9" | "F10" | "F12"
+                )
+            };
+            if self.config.quick_menu_key.eq_ignore_ascii_case(&self.config.turbo_key) {
+                ui.add_space(4.0);
+                badge_chip(ui, "Aviso: Menú In-Game y Turbo usan la misma tecla — elige teclas diferentes.", p.accent_red, p);
+            } else if is_game_fkey(&self.config.quick_menu_key) || is_game_fkey(&self.config.turbo_key) {
+                ui.add_space(4.0);
+                badge_chip(ui, "Nota: F1–F10 y F12 tienen funciones propias en Pokémon Reloaded / GM8; se recomienda HOME, F11, PageUp o F8.", p.accent_secondary, p);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Turbo Speedhack:").size(12.0).color(p.text_primary));
+                let mult_vals = [2.0_f32, 4.0, 8.0, 10.0];
+                let mult_lbls = ["x2", "x4", "x8", "x10"];
+                let mult_idx = mult_vals
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| ((*a - self.config.default_turbo_mult).abs()).total_cmp(&((*b - self.config.default_turbo_mult).abs())))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                if let Some(pick) = segmented_control(ui, "turbo_mult_seg", &mult_lbls, mult_idx, p) {
+                    self.config.default_turbo_mult = mult_vals[pick];
+                    self.mark_config_dirty();
+                }
+                if ui.add(egui::Slider::new(&mut self.config.default_turbo_mult, 1.0..=20.0).step_by(0.5).suffix("x")).changed() {
+                    self.mark_config_dirty();
+                }
+            });
+
+            ui.add_space(8.0);
+            egui::Frame::none()
+                .fill(p.bg_control)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .rounding(egui::Rounding::same(8.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    section_kicker(ui, "ATAJOS ORIGINALES (RELOADED F1–F12 Y LAUNCHER)", p.accent_secondary);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("• Launcher: Enter / Ctrl+Enter = Iniciar juego  |  Ctrl+1..7 = Cambiar pestaña  |  F5 = Refrescar\n• Juego (F1–F12): Todas las teclas F1–F10 y F12 conservan su función original intacta dentro de Pokémon Reloaded\n• In-Game OpenGMK: Select+Start / Guía (mando) o tu tecla (HOME/F11) = Menú Rápido  |  PAGEUP/F8 = Turbo ON/OFF")
+                            .size(11.0)
+                            .color(p.text_secondary),
+                    );
+                });
+        });
+
+        ui.add_space(10.0);
+
+        // Tarjeta 3: Tabla detallada de reasignación (controls.conf)
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "LISTADO COMPLETO DE TECLAS (CONTROLS.CONF)", p.accent_secondary);
+            ui.add_space(6.0);
 
             for b in &mut self.control_bindings {
                 ui.horizontal(|ui| {
@@ -2544,7 +3113,10 @@ impl LauncherApp {
     }
 
     fn start_lan_host_and_connect(&mut self) {
-        let port = self.lan_port_input.trim().parse::<u16>().unwrap_or(DEFAULT_LAN_PORT);
+        let Some(port) = Self::parse_valid_port(&self.lan_port_input) else {
+            self.notify("Puerto LAN inválido: introduce un número entre 1 y 65535.", true);
+            return;
+        };
         let gdir = if self.config.game_path.is_file() {
             self.config.game_path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
         } else {
@@ -2755,12 +3327,8 @@ impl LauncherApp {
                         2 => {
                             self.lan_server = None;
                             self.apply_online_profile(true, "relay", "", None);
-                            self.discovered_rooms = lan_server::discover_lan_rooms(450);
-                            if let Some(first) = self.discovered_rooms.first() {
-                                self.notify(format!("Sala '{}' encontrada ({}). Pulsa Unirse abajo.", first.room, first.addr), false);
-                            } else {
-                                self.notify("Modo Cliente LAN listo. Busca salas o escribe la IP del host.", false);
-                            }
+                            self.spawn_lan_discovery();
+                            self.notify("Modo Cliente LAN listo. Buscando salas en la red...", false);
                         }
                         _ => {
                             self.lan_server = None;
@@ -3027,17 +3595,18 @@ impl LauncherApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Puerto LAN:").size(12.0).color(p.text_secondary));
                     ui.add(egui::TextEdit::singleline(&mut self.lan_port_input).desired_width(64.0));
+                    let lan_port_ok = Self::parse_valid_port(&self.lan_port_input).is_some();
+                    if !lan_port_ok {
+                        ui.label(RichText::new("(1–65535)").size(11.0).color(p.accent_red));
+                    }
                     if action_pill_button(ui, "Iniciar Sala LAN (1-Click)", true, p).clicked() {
                         self.start_lan_host_and_connect();
                     }
 
-                    if action_pill_button(ui, "Buscar Salas en Wi-Fi / LAN", false, p).clicked() {
-                        self.discovered_rooms = lan_server::discover_lan_rooms(450);
-                        if self.discovered_rooms.is_empty() {
-                            self.notify("No se detectaron salas LAN activas en el Wi-Fi.", false);
-                        } else {
-                            self.notify(format!("{} sala(s) LAN encontrada(s).", self.discovered_rooms.len()), false);
-                        }
+                    let discovering = self.lan_discovery_running.load(std::sync::atomic::Ordering::Relaxed);
+                    let scan_lbl = if discovering { "Buscando..." } else { "Buscar Salas en Wi-Fi / LAN" };
+                    if action_pill_button(ui, scan_lbl, false, p).clicked() && !discovering {
+                        self.spawn_lan_discovery();
                     }
 
                     if action_pill_button(ui, "Refrescar IPs", false, p).clicked() {
@@ -3046,10 +3615,12 @@ impl LauncherApp {
 
                     if action_pill_button(ui, "Abrir Firewall (7777/7778)", false, p).clicked() {
                         let port = self.lan_port_input.trim().parse::<u16>().unwrap_or(DEFAULT_LAN_PORT);
-                        match online_sync::open_lan_firewall_ports(port, lan_server::LAN_DISCOVERY_PORT) {
-                            Ok(msg) => self.notify(msg, false),
-                            Err(e) => self.notify(e, true),
-                        }
+                        self.spawn_lan_task("Abriendo puertos LAN en Firewall de Windows...", move || {
+                            match online_sync::open_lan_firewall_ports(port, lan_server::LAN_DISCOVERY_PORT) {
+                                Ok(msg) => (msg, false, false),
+                                Err(e) => (e, true, false),
+                            }
+                        });
                     }
                 });
 
@@ -3057,7 +3628,7 @@ impl LauncherApp {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Salas detectadas en la red:").size(12.0).color(p.accent_green).strong());
                     for rm in self.discovered_rooms.clone() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!("{} — Sala '{}' ({} jug.) [{}]", rm.host_name, rm.room, rm.players, rm.addr))
                                     .size(12.0)
@@ -3067,44 +3638,49 @@ impl LauncherApp {
                                 self.apply_online_profile(true, "relay", &rm.addr, Some(&rm.room));
 
                                 if !has_pack || !has_world || !has_online_motor || !has_sfx {
-                                    match lan_server::fetch_online_assets_from_lan(
-                                        &rm.addr,
-                                        &self.config.game_path,
-                                        &bin_dir,
-                                    ) {
-                                        Ok(transfer_msg) => {
-                                            self.refresh_all();
-                                            self.notify(format!("Unido a {} — {}", rm.host_name, transfer_msg), false);
-                                        }
-                                        Err(e) => {
-                                            self.notify(format!("Unido a {}, aviso pack LAN: {}", rm.host_name, e), true);
-                                        }
-                                    }
+                                    let addr = rm.addr.clone();
+                                    let host_name = rm.host_name.clone();
+                                    let gp = self.config.effective_game_path();
+                                    let bd = bin_dir.clone();
+                                    self.spawn_lan_task(
+                                        &format!("Unido a {} — descargando recursos Online por LAN...", rm.host_name),
+                                        move || match lan_server::fetch_online_assets_from_lan(&addr, &gp, &bd) {
+                                            Ok(transfer_msg) => (
+                                                format!("Unido a {} — {}", host_name, transfer_msg),
+                                                false,
+                                                true,
+                                            ),
+                                            Err(e) => (
+                                                format!("Unido a {}, aviso pack LAN: {}", host_name, e),
+                                                true,
+                                                false,
+                                            ),
+                                        },
+                                    );
                                 } else {
                                     self.notify(format!("Conectado a sala de {} ({}).", rm.host_name, rm.addr), false);
                                 }
                             }
                             if action_pill_button(ui, "Sync Mods LAN", false, p).clicked() {
-                                match lan_server::sync_mods_from_lan(&rm.addr, &self.config.game_path) {
-                                    Ok(msg) => {
-                                        self.refresh_all();
-                                        self.notify(msg, false);
+                                let addr = rm.addr.clone();
+                                let gp = self.config.effective_game_path();
+                                self.spawn_lan_task("Sincronizando mods desde host LAN...", move || {
+                                    match lan_server::sync_mods_from_lan(&addr, &gp) {
+                                        Ok(msg) => (msg, false, true),
+                                        Err(e) => (e, true, false),
                                     }
-                                    Err(e) => self.notify(e, true),
-                                }
+                                });
                             }
                             if action_pill_button(ui, "Recibir Save Co-op", false, p).clicked() {
-                                match lan_server::fetch_coop_save_from_lan(
-                                    &rm.addr,
-                                    &self.config.game_path,
-                                    &self.config.backups_dir,
-                                ) {
-                                    Ok(msg) => {
-                                        self.refresh_all();
-                                        self.notify(msg, false);
+                                let addr = rm.addr.clone();
+                                let gp = self.config.effective_game_path();
+                                let bk = self.config.effective_backups_dir();
+                                self.spawn_lan_task("Recibiendo partida co-op desde host LAN...", move || {
+                                    match lan_server::fetch_coop_save_from_lan(&addr, &gp, &bk) {
+                                        Ok(msg) => (msg, false, true),
+                                        Err(e) => (e, true, false),
                                     }
-                                    Err(e) => self.notify(e, true),
-                                }
+                                });
                             }
                         });
                     }
@@ -3216,11 +3792,43 @@ impl LauncherApp {
                     ui.add(egui::TextEdit::singleline(&mut self.net_probe_host).desired_width(160.0));
                     ui.label(RichText::new("Puerto:").size(12.0).color(p.text_secondary));
                     ui.add(egui::TextEdit::singleline(&mut self.net_probe_port).desired_width(60.0));
-                    if action_pill_button(ui, "Probar latencia TCP", false, p).clicked() {
-                        let port = self.net_probe_port.trim().parse::<u16>().unwrap_or(7777);
-                        match online_diag::probe_tcp_endpoint(&self.net_probe_host, port) {
-                            Ok(msg) => self.net_probe_result = Some((msg, false)),
-                            Err(e) => self.net_probe_result = Some((e, true)),
+                    let probing = self.net_probe_running.load(std::sync::atomic::Ordering::Relaxed);
+                    let probe_lbl = if probing { "Probando..." } else { "Probar latencia TCP" };
+                    if action_pill_button(ui, probe_lbl, false, p).clicked() && !probing {
+                        match self.net_probe_port.trim().parse::<u16>() {
+                            Ok(port) if port > 0 && !self.net_probe_host.trim().is_empty() => {
+                                if self
+                                    .net_probe_running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        std::sync::atomic::Ordering::AcqRel,
+                                        std::sync::atomic::Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    let host = self.net_probe_host.trim().to_string();
+                                    let flag = Arc::clone(&self.net_probe_running);
+                                    let out = Arc::clone(&self.net_probe_pending);
+                                    std::thread::spawn(move || {
+                                        let res = match online_diag::probe_tcp_endpoint(&host, port) {
+                                            Ok(msg) => (msg, false),
+                                            Err(e) => (e, true),
+                                        };
+                                        if let Ok(mut g) = out.lock() {
+                                            *g = Some(res);
+                                        }
+                                        flag.store(false, std::sync::atomic::Ordering::Release);
+                                        crate::win_tray::imp::wake_launcher_window();
+                                    });
+                                }
+                            }
+                            _ => {
+                                self.net_probe_result = Some((
+                                    "Host o puerto TCP inválido (usa 1..=65535).".to_string(),
+                                    true,
+                                ));
+                            }
                         }
                     }
                 });
@@ -3250,7 +3858,7 @@ impl LauncherApp {
                     .strong(),
             );
             ui.label(
-                RichText::new("Incluye: Capa nativa C + Win32 (DXGI hardware probe, Plan Alto Rendimiento, GPU dedicada HKCU y WinHTTP sin consola), Ficha Viva de Entrenador (.gif + 6 Pokémon + última ranura real), controles segmentados adaptados al tema, caché offline SHA-256 en bin/ y Kit LAN Portátil + Sync Mods/Co-op.")
+                RichText::new("Incluye: capa nativa Win32/WinHTTP streaming, persistencia atómica con backups automáticos, Ficha Viva de Entrenador (.gif + cuadrícula 3×2), visor gráfico de mando en vivo, Menú Rápido/Speedhack in-game, caché SHA-256 en bin/ y Sala LAN / Zibelan.")
                     .size(11.5)
                     .color(p.text_secondary),
             );
@@ -3294,11 +3902,19 @@ impl LauncherApp {
                         ui.horizontal(|ui| {
                             if let Some(url) = info.exe_download_url {
                                 if action_pill_button(ui, &format!("Descargar e instalar {}", info.tag), true, p).clicked() {
-                                    updater::download_and_install_update(url, Arc::clone(&self.update_state));
+                                    updater::download_and_install_update(
+                                        url,
+                                        info.expected_sha256.clone(),
+                                        Arc::clone(&self.update_state),
+                                    );
                                 }
                             }
                             if action_pill_button(ui, "Abrir en navegador", false, p).clicked() {
-                                let _ = std::process::Command::new("explorer").arg(&info.html_url).spawn();
+                                if info.html_url.starts_with("https://") {
+                                    let _ = std::process::Command::new("explorer").arg(&info.html_url).spawn();
+                                } else {
+                                    self.notify("URL de release inválida (debe usar HTTPS).", true);
+                                }
                             }
                         });
                     } else {
@@ -3333,6 +3949,10 @@ impl LauncherApp {
             PendingConfirm::ResetSettings => (
                 "Restablecer ajustes",
                 "Se restaurarán la configuración visual, FPS y rutas recomendadas por defecto.".to_string(),
+            ),
+            PendingConfirm::ExitDuringImport => (
+                "Extracción en curso",
+                "Hay un archivo .zip/.7z extrayéndose ahora mismo.\n¿Deseas cancelar la extracción y salir del Launcher?".to_string(),
             ),
         };
 
@@ -3381,6 +4001,16 @@ impl LauncherApp {
                                 let _ = self.config.save();
                                 self.refresh_all();
                                 self.notify("Ajustes restablecidos.", false);
+                            }
+                            PendingConfirm::ExitDuringImport => {
+                                if let Some(arc) = &self.async_import {
+                                    if let Ok(g) = arc.lock() {
+                                        g.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                                self.force_exit = true;
+                                self.tray.set_icon_visible(false);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
                     }

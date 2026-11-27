@@ -14,6 +14,52 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_LAN_PORT: u16 = 7777;
 pub const LAN_DISCOVERY_PORT: u16 = 7778;
+const MAX_TCP_LINE_BYTES: usize = 4096;
+const MAX_LAN_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_LAN_ZIP_TOTAL_BYTES: u64 = 96 * 1024 * 1024;
+const PENDING_REQ_TTL: Duration = Duration::from_secs(120);
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut raw = Vec::with_capacity(256);
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if raw.len() + take > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Línea LAN excede límite permitido",
+                ));
+            }
+            raw.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let len = buf.len();
+            if raw.len() + len > max_bytes {
+                reader.consume(len);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Línea LAN excede límite permitido",
+                ));
+            }
+            raw.extend_from_slice(buf);
+            reader.consume(len);
+        }
+    }
+    let read_len = raw.len();
+    *out = String::from_utf8_lossy(&raw).into_owned();
+    Ok(read_len)
+}
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredLanRoom {
@@ -115,6 +161,8 @@ impl ServerShared {
 pub struct LanServerHandle {
     pub port: u16,
     shared: Arc<ServerShared>,
+    tcp_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    udp_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl LanServerHandle {
@@ -167,7 +215,7 @@ impl LanServerHandle {
 
         // Hilo TCP principal
         let shared_tcp = Arc::clone(&shared);
-        thread::spawn(move || {
+        let tcp_handle = thread::spawn(move || {
             while shared_tcp.running.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, addr)) => {
@@ -189,9 +237,9 @@ impl LanServerHandle {
         });
 
         // Hilo UDP discovery (para que otros PCs en el mismo Wi-Fi / Hotspot encuentren la sala solos)
-        if enable_udp {
+        let udp_handle = if enable_udp {
             let shared_udp = Arc::clone(&shared);
-            thread::spawn(move || {
+            Some(thread::spawn(move || {
                 let Ok(sock) = UdpSocket::bind(format!("0.0.0.0:{}", LAN_DISCOVERY_PORT)) else {
                     shared_udp.push_log(format!(
                         "Aviso: puerto UDP {} ocupado (el TCP :{} sigue activo manualmente).",
@@ -227,12 +275,16 @@ impl LanServerHandle {
                         }
                     }
                 }
-            });
-        }
+            }))
+        } else {
+            None
+        };
 
         Ok(Self {
             port: actual_port,
             shared,
+            tcp_thread: Mutex::new(Some(tcp_handle)),
+            udp_thread: Mutex::new(udp_handle),
         })
     }
 
@@ -243,6 +295,19 @@ impl LanServerHandle {
                 let _ = p.stream.shutdown(std::net::Shutdown::Both);
             }
             peers.clear();
+        }
+        if let Ok(mut reqs) = self.shared.pending_reqs.lock() {
+            reqs.clear();
+        }
+        if let Ok(mut g) = self.tcp_thread.lock() {
+            if let Some(h) = g.take() {
+                let _ = h.join();
+            }
+        }
+        if let Ok(mut g) = self.udp_thread.lock() {
+            if let Some(h) = g.take() {
+                let _ = h.join();
+            }
         }
         self.shared.push_log("Sala LAN detenida.");
     }
@@ -349,7 +414,7 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
 
     while shared.running.load(Ordering::Relaxed) {
         line.clear();
-        match reader.read_line(&mut line) {
+        match read_bounded_line(&mut reader, &mut line, MAX_TCP_LINE_BYTES) {
             Ok(0) => break,
             Ok(_) => {
                 let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
@@ -426,6 +491,7 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
                             let kind = rp.next().unwrap_or("duel");
                             let info = rp.next().unwrap_or("");
                             if let Ok(mut reqs) = shared.pending_reqs.lock() {
+                                reqs.retain(|_, ts| ts.elapsed() < PENDING_REQ_TTL);
                                 reqs.insert((id, target_id), Instant::now());
                             }
                             let msg = if info.is_empty() {
@@ -592,6 +658,9 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
         }
     }
 
+    if let Ok(mut reqs) = shared.pending_reqs.lock() {
+        reqs.retain(|&(s, t), ts| s != id && t != id && ts.elapsed() < PENDING_REQ_TTL);
+    }
     if registered {
         if let Ok(mut peers) = shared.peers.lock() {
             peers.remove(&id);
@@ -815,20 +884,32 @@ pub fn sync_mods_from_lan(server_addr: &str, game_path: &Path) -> Result<String,
     let mods_root = game_dir.join("mods");
     let _ = fs::create_dir_all(&mods_root);
     let mut count = 0usize;
+    let mut total_bytes: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
-        let out = mods_root.join(rel);
+        let out = crate::importer::safe_join_confined(&mods_root, &rel.to_string_lossy())?;
         if entry.is_dir() {
             let _ = fs::create_dir_all(&out);
         } else {
+            if entry.size() > MAX_LAN_ZIP_ENTRY_BYTES {
+                return Err(format!("Archivo LAN '{}' supera límite de {} MB.", rel.display(), MAX_LAN_ZIP_ENTRY_BYTES / (1024 * 1024)));
+            }
+            total_bytes = total_bytes.saturating_add(entry.size());
+            if total_bytes > MAX_LAN_ZIP_TOTAL_BYTES {
+                return Err("El paquete de mods LAN supera el tamaño máximo seguro (96 MB).".to_string());
+            }
             if let Some(parent) = out.parent() {
                 let _ = fs::create_dir_all(parent);
             }
             let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            let mut limited = entry.take(MAX_LAN_ZIP_ENTRY_BYTES + 1);
+            limited.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            if (buf.len() as u64) > MAX_LAN_ZIP_ENTRY_BYTES {
+                return Err("Entrada de mods LAN excede tamaño permitido.".to_string());
+            }
             crate::saves::atomic_write_file(&out, &buf).map_err(|e| e.to_string())?;
             count += 1;
         }
@@ -870,17 +951,32 @@ pub fn fetch_coop_save_from_lan(
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("ZIP co-op inválido: {}", e))?;
     let mut written = Vec::new();
+    let mut total_bytes: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
-        let out = game_dir.join(&rel);
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > MAX_LAN_ZIP_ENTRY_BYTES {
+            return Err(format!("Archivo co-op '{}' excede tamaño seguro.", rel.display()));
+        }
+        total_bytes = total_bytes.saturating_add(entry.size());
+        if total_bytes > MAX_LAN_ZIP_TOTAL_BYTES {
+            return Err("Paquete de partida co-op LAN supera el límite permitido.".to_string());
+        }
+        let out = crate::importer::safe_join_confined(game_dir, &rel.to_string_lossy())?;
         if let Some(parent) = out.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        let mut limited = entry.take(MAX_LAN_ZIP_ENTRY_BYTES + 1);
+        limited.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if (buf.len() as u64) > MAX_LAN_ZIP_ENTRY_BYTES {
+            return Err("Entrada co-op LAN excede límite permitido.".to_string());
+        }
         crate::saves::atomic_write_file(&out, &buf).map_err(|e| e.to_string())?;
         written.push(rel.to_string_lossy().to_string());
     }
@@ -967,6 +1063,9 @@ pub fn detect_local_ipv4s() -> Vec<LocalIpEntry> {
         }
         let mut buf = vec![0u8; size as usize];
         if GetIpAddrTable(buf.as_mut_ptr(), &mut size, 1) != 0 {
+            return out;
+        }
+        if buf.len() < 4 {
             return out;
         }
         let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
@@ -1279,5 +1378,25 @@ mod tests {
             }
             other => panic!("WSYNC no devolvió WP esperado: {:?}", other),
         }
+    }
+
+    #[test]
+    fn bounded_tcp_line_reader_rejects_oversized_lines() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jh = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"OK_LINE\n");
+            let big = vec![b'A'; MAX_TCP_LINE_BYTES + 64];
+            let _ = s.write_all(&big);
+            let _ = s.write_all(b"\n");
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        assert!(read_bounded_line(&mut reader, &mut line, MAX_TCP_LINE_BYTES).unwrap() > 0);
+        assert_eq!(line.trim(), "OK_LINE");
+        assert!(read_bounded_line(&mut reader, &mut line, MAX_TCP_LINE_BYTES).is_err());
+        let _ = jh.join();
     }
 }
