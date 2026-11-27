@@ -90,7 +90,12 @@ pub fn pin_high_perf_gpu_for_exe(exe_path: &Path) -> bool {
 }
 
 pub fn http_get_https(host: &str, port: u16, path: &str) -> Result<String, String> {
-    imp::http_get_https(host, port, path)
+    let bytes = imp::http_get_bytes(host, port, path, 64 * 1024)?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+pub fn http_get_bytes(host: &str, port: u16, path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    imp::http_get_bytes(host, port, path, max_bytes)
 }
 
 #[cfg(windows)]
@@ -174,10 +179,11 @@ mod imp {
         unsafe { winopt_set_gpu_high_perf_hkcu(wide.as_ptr()) != 0 }
     }
 
-    pub fn http_get_https(host: &str, port: u16, path: &str) -> Result<String, String> {
+    pub fn http_get_bytes(host: &str, port: u16, path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         let h_w = to_wide_z(host);
         let p_w = to_wide_z(path);
-        let mut buf = vec![0u8; 64 * 1024];
+        let cap = max_bytes.clamp(1024, 4 * 1024 * 1024);
+        let mut buf = vec![0u8; cap];
         let mut len: i32 = 0;
         let ok = unsafe {
             winopt_http_get_https(
@@ -189,9 +195,10 @@ mod imp {
                 &mut len,
             )
         };
-        if ok != 0 && len >= 0 {
+        if ok != 0 && len > 0 {
             let n = (len as usize).min(buf.len());
-            Ok(String::from_utf8_lossy(&buf[..n]).to_string())
+            buf.truncate(n);
+            Ok(buf)
         } else {
             Err(format!("WinHTTP fallo consultando {}:{}{}", host, port, path))
         }
@@ -213,7 +220,7 @@ mod imp {
     pub fn set_gpu_pref_hkcu(_exe_path: &Path) -> bool {
         false
     }
-    pub fn http_get_https(_host: &str, _port: u16, _path: &str) -> Result<String, String> {
+    pub fn http_get_bytes(_host: &str, _port: u16, _path: &str, _max_bytes: usize) -> Result<Vec<u8>, String> {
         Err("WinHTTP disponible solo en Windows".to_string())
     }
 }

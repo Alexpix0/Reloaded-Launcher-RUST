@@ -6,6 +6,7 @@ use crate::lan_server::{self, DiscoveredLanRoom, LanServerHandle, LocalIpEntry, 
 use crate::mods_manager::{CustomModInfo, ModsManager};
 use crate::online_diag;
 use crate::online_sync::{self, OnlinePackSyncState, PublicWorldState};
+use crate::pkmn_sprites::{self, SpritePackProgress};
 use crate::runner::{EngineSupervisor, RunnerEvent, RunnerStatus};
 use crate::saves::{BackupFileInfo, SaveFileInfo, SaveManager};
 use crate::stats::{append_audit_log, format_duration, LauncherStats};
@@ -143,6 +144,8 @@ pub struct LauncherApp {
     tab_fade_until: f64,
     bin_integrity: (usize, usize),
     recorded_bin_pack: bool,
+    sprite_pack_state: Arc<Mutex<SpritePackProgress>>,
+    cached_pkmn_count: usize,
 }
 
 impl LauncherApp {
@@ -179,6 +182,7 @@ impl LauncherApp {
             .and_then(|p| p.parent().map(|d| d.join("bin")))
             .unwrap_or_else(|| PathBuf::from("bin"));
         let bin_integrity = cache.verify_bin_hashes_offline(&bin_dir);
+        let cached_pkmn_count = pkmn_sprites::count_cached_base_sprites(&pkmn_sprites::sprites_root_dir());
 
         Self {
             config,
@@ -228,6 +232,8 @@ impl LauncherApp {
             tab_fade_until: 0.0,
             bin_integrity,
             recorded_bin_pack: false,
+            sprite_pack_state: Arc::new(Mutex::new(SpritePackProgress::default())),
+            cached_pkmn_count,
         }
     }
 
@@ -560,6 +566,16 @@ impl LauncherApp {
 }
 
 impl eframe::App for LauncherApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let bg = ThemePalette::from_preset(self.config.theme).bg_window;
+        [
+            (bg.r() as f32) / 255.0,
+            (bg.g() as f32) / 255.0,
+            (bg.b() as f32) / 255.0,
+            1.0,
+        ]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let palette = ThemePalette::from_preset(self.config.theme);
 
@@ -1134,13 +1150,14 @@ impl LauncherApp {
             .or_else(|| sorted_saves.first().cloned());
 
         let wide_play = ui.available_width() >= 640.0;
+        let card_min_h = (ui.available_height() - 106.0).clamp(260.0, 380.0);
         let col_count = if wide_play { 2 } else { 1 };
         ui.columns(col_count, |cols| {
-            // Columna Izquierda: Ficha Viva de Entrenador (.gif + 6 Pokémon + última ranura)
+            // Columna Izquierda: Ficha Viva de Entrenador (.gif pausado + 6 Pokémon saltando + última ranura)
             Self::card_frame(p).show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
                 if wide_play {
-                    ui.set_min_height(216.0);
+                    ui.set_min_height(card_min_h);
                 }
 
                 ui.horizontal(|ui| {
@@ -1152,16 +1169,18 @@ impl LauncherApp {
                             if ui.small_button("▶").on_hover_text("Siguiente ranura").clicked() {
                                 let next = (idx + 1) % sorted_saves.len();
                                 self.selected_card_slot = Some(sorted_saves[next].slot);
+                                self.sprite_cache.reset_play_once();
                             }
                             if ui.small_button("◀").on_hover_text("Ranura anterior").clicked() {
                                 let prev = if idx == 0 { sorted_saves.len() - 1 } else { idx - 1 };
                                 self.selected_card_slot = Some(sorted_saves[prev].slot);
+                                self.sprite_cache.reset_play_once();
                             }
-                            ui.label(RichText::new(format!("Ranura #{}", cur_slot)).size(10.5).color(p.text_muted));
+                            ui.label(RichText::new(format!("Ranura #{}", cur_slot)).size(11.0).color(p.text_muted));
                         });
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 if let Some(save) = active_save {
                     let unsaved_changes = self
@@ -1174,15 +1193,17 @@ impl LauncherApp {
                     let now_t = ui.ctx().input(|i| i.time);
 
                     ui.horizontal(|ui| {
-                        // Avatar del entrenador (.gif o .png)
-                        let avatar_size = Vec2::new(54.0, 54.0);
-                        let (av_rect, _) = ui.allocate_exact_size(avatar_size, egui::Sense::hover());
+                        // Avatar del entrenador (.gif reproducido UNA vez y pausado en el último frame, o .png vivo)
+                        let avatar_size = Vec2::new(68.0, 68.0);
+                        let (av_rect, av_resp) = ui.allocate_exact_size(avatar_size, egui::Sense::hover());
                         if ui.is_rect_visible(av_rect) {
-                            ui.painter().rect_filled(av_rect, 8.0, p.bg_control);
-                            ui.painter().rect_stroke(av_rect, 8.0, Stroke::new(1.0_f32, p.border_subtle));
+                            ui.painter().rect_filled(av_rect, 10.0, p.bg_control);
+                            ui.painter().rect_stroke(av_rect, 10.0, Stroke::new(1.2_f32, p.border_subtle));
                         }
                         if let Some(ref sp_path) = snap.trainer_sprite_path {
-                            if let Some((tex_id, sz)) = self.sprite_cache.get_texture(ui.ctx(), sp_path, now_t) {
+                            if let Some((tex_id, sz, anim_on)) =
+                                self.sprite_cache.get_texture(ui.ctx(), sp_path, now_t, false)
+                            {
                                 let inner = av_rect.shrink(4.0);
                                 let aspect = (sz[0] as f32).max(1.0) / (sz[1] as f32).max(1.0);
                                 let draw_sz = if aspect >= 1.0 {
@@ -1197,28 +1218,34 @@ impl LauncherApp {
                                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                     Color32::WHITE,
                                 );
+                                if anim_on {
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                                }
                             }
                         } else {
+                            let c = av_rect.center();
+                            ui.painter().circle_stroke(c, 16.0, Stroke::new(1.5_f32, p.border_subtle));
                             ui.painter().text(
-                                av_rect.center(),
+                                c,
                                 egui::Align2::CENTER_CENTER,
                                 format!("#{}", save.slot),
-                                egui::FontId::proportional(14.0),
+                                egui::FontId::proportional(15.0),
                                 p.accent_secondary,
                             );
+                            av_resp.on_hover_text("Inicia esta partida una vez para capturar el sprite real de tu entrenador.");
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 status_dot(ui, p.accent_secondary);
-                                ui.label(RichText::new(&snap.trainer_name).size(15.0).color(p.text_primary).strong());
+                                ui.label(RichText::new(&snap.trainer_name).size(16.5).color(p.text_primary).strong());
                                 badge_chip(ui, &format!("Ranura #{}", save.slot), p.accent_secondary, p);
                                 if unsaved_changes {
                                     badge_chip(ui, "Sin copia", p.accent_primary, p);
                                 }
                             });
-                            ui.add_space(3.0);
+                            ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 if !snap.location.trim().is_empty() {
                                     badge_chip(ui, &snap.location, p.accent_green, p);
@@ -1231,41 +1258,52 @@ impl LauncherApp {
                                     badge_chip(ui, &seen_txt, p.accent_primary, p);
                                 }
                             });
-                            ui.add_space(2.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!(
                                     "Guardado: {}  •  {} KB",
                                     Self::format_relative_time(save.last_modified),
                                     (save.file_size + 1023) / 1024
                                 ))
-                                .size(11.0)
+                                .size(11.5)
                                 .color(p.text_muted),
                             );
                         });
                     });
 
-                    // Fila con los 6 Pokémon del equipo (.gif)
-                    ui.add_space(8.0);
+                    // Fila ampliada con los 6 Pokémon del equipo (saltando estilo clásico + caché 1..=1025 propio)
+                    ui.add_space(12.0);
                     let data_dir = if self.config.game_path.is_file() {
                         self.config.game_path.parent().unwrap_or(self.config.game_path.as_path()).join("data")
                     } else {
                         self.config.game_path.join("data")
                     };
                     if !snap.party.is_empty() {
+                        let pairs: Vec<(i32, bool)> = snap.party.iter().map(|m| (m.species, m.shiny)).collect();
+                        pkmn_sprites::ensure_party_sprites_async(&pairs);
+
+                        let avail_w = ui.available_width();
+                        let slot_w = ((avail_w - 25.0) / 6.0).clamp(44.0, 62.0);
                         ui.horizontal(|ui| {
-                            for mon in snap.party.iter().take(6) {
-                                let slot_sz = Vec2::new(40.0, 44.0);
+                            for (idx, mon) in snap.party.iter().take(6).enumerate() {
+                                let slot_sz = Vec2::new(slot_w, 56.0);
                                 let (r, resp) = ui.allocate_exact_size(slot_sz, egui::Sense::hover());
                                 if ui.is_rect_visible(r) {
                                     let brd_col = if mon.shiny { p.accent_primary } else { p.border_subtle };
-                                    ui.painter().rect_filled(r, 7.0, p.bg_control);
-                                    ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0_f32, brd_col));
+                                    ui.painter().rect_filled(r, 8.0, p.bg_control);
+                                    ui.painter().rect_stroke(r, 8.0, Stroke::new(1.1_f32, brd_col));
                                 }
+                                // Pequeño salto estilo RPG Pokémon alternado entre compañeros
+                                let beat = ((now_t * 3.4 + (idx as f64) * 0.35) % 1.0) < 0.45;
+                                let hop_y = if beat { -2.5 } else { 0.5 };
                                 if let Some(pk_path) = resolve_pokemon_sprite(&data_dir, mon.species, mon.shiny) {
-                                    if let Some((tid, _)) = self.sprite_cache.get_texture(ui.ctx(), &pk_path, now_t) {
+                                    if let Some((tid, _, _)) =
+                                        self.sprite_cache.get_texture(ui.ctx(), &pk_path, now_t, true)
+                                    {
+                                        let img_sz = (slot_w - 10.0).min(38.0);
                                         let img_r = Rect::from_center_size(
-                                            Pos2::new(r.center().x, r.top() + 17.0),
-                                            Vec2::new(28.0, 28.0),
+                                            Pos2::new(r.center().x, r.top() + 21.0 + hop_y),
+                                            Vec2::splat(img_sz),
                                         );
                                         ui.painter().image(
                                             tid,
@@ -1277,10 +1315,10 @@ impl LauncherApp {
                                 }
                                 if mon.level > 0 {
                                     ui.painter().text(
-                                        Pos2::new(r.center().x, r.bottom() - 6.5),
+                                        Pos2::new(r.center().x, r.bottom() - 8.0),
                                         egui::Align2::CENTER_CENTER,
                                         format!("Nv.{}", mon.level),
-                                        egui::FontId::proportional(8.8),
+                                        egui::FontId::proportional(9.5),
                                         if mon.shiny { p.accent_primary } else { p.text_muted },
                                     );
                                 }
@@ -1292,16 +1330,25 @@ impl LauncherApp {
                                 ));
                             }
                         });
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(85));
                     } else {
-                        ui.label(
-                            RichText::new("Inicia partida para mostrar los 6 Pokémon de tu equipo aquí.")
-                                .size(10.5)
-                                .color(p.text_muted),
-                        );
+                        egui::Frame::none()
+                            .fill(p.bg_control)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .rounding(egui::Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 14.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("Inicia partida una vez para capturar tu personaje exacto y tus 6 Pokémon.")
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                );
+                            });
                     }
 
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
                         if action_pill_button(ui, "Respaldar", false, p).clicked() {
                             match SaveManager::create_automatic_backup(&save.path, &self.config.backups_dir) {
                                 Ok(bk) => {
@@ -1316,20 +1363,27 @@ impl LauncherApp {
                         if action_pill_button(ui, "Partidas", false, p).clicked() {
                             self.switch_tab(Tab::Saves);
                         }
+                        if self.cached_pkmn_count < pkmn_sprites::MAX_DEX_ID as usize {
+                            let label = format!("Sprites 1025 ({}/1025)", self.cached_pkmn_count);
+                            if action_pill_button(ui, &label, false, p).clicked() {
+                                pkmn_sprites::start_bulk_download_1025(Arc::clone(&self.sprite_pack_state));
+                                self.switch_tab(Tab::Files);
+                            }
+                        }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 } else {
                     ui.horizontal(|ui| {
                         status_dot(ui, p.accent_primary);
-                        ui.label(RichText::new("Nueva aventura").size(14.5).color(p.text_primary).strong());
+                        ui.label(RichText::new("Nueva aventura").size(15.5).color(p.text_primary).strong());
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new("Sin archivos .sav aún. Al guardar dentro del juego se activará la protección atómica.")
                             .size(12.0)
                             .color(p.text_secondary),
                     );
-                    ui.add_space(28.0);
+                    ui.add_space(36.0);
                 }
 
                 let play_summary = if self.stats.session_count > 0 {
@@ -1341,7 +1395,7 @@ impl LauncherApp {
                 } else {
                     "Sin sesiones registradas aún".to_string()
                 };
-                ui.label(RichText::new(play_summary).size(11.0).color(p.text_muted));
+                ui.label(RichText::new(play_summary).size(11.5).color(p.text_muted));
 
                 let net_summary = if let Some(srv) = &self.lan_server {
                     let s = srv.snapshot();
@@ -1351,10 +1405,10 @@ impl LauncherApp {
                 } else {
                     "Red: Modo local offline".to_string()
                 };
-                ui.label(RichText::new(net_summary).size(11.0).color(if self.lan_server.is_some() { p.accent_green } else { p.text_muted }));
+                ui.label(RichText::new(net_summary).size(11.5).color(if self.lan_server.is_some() { p.accent_green } else { p.text_muted }));
             });
 
-            // Columna Derecha: Pacing y Perfiles Rápidos con controles segmentados
+            // Columna Derecha: Pacing y Perfiles Rápidos con controles segmentados amplios
             let right_idx = if wide_play { 1 } else { 0 };
             if !wide_play {
                 cols[0].add_space(10.0);
@@ -1362,11 +1416,11 @@ impl LauncherApp {
             Self::card_frame(p).show(&mut cols[right_idx], |ui| {
                 ui.set_width(ui.available_width());
                 if wide_play {
-                    ui.set_min_height(216.0);
+                    ui.set_min_height(card_min_h);
                 }
 
                 section_kicker(ui, "RENDIMIENTO OPEN GMK", p.accent_primary);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 let fps_idx = match self.config.fps_mode {
                     FpsMode::Native30 => 0,
@@ -1392,64 +1446,68 @@ impl LauncherApp {
                     let _ = self.config.save();
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(14.0);
                 if animated_toggle(ui, &mut self.config.show_fps, "Mostrar contador FPS (-F)", None, p) {
                     let _ = self.config.save();
                 }
 
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Perfil:").size(11.5).color(p.text_muted));
-                    let prof_idx = if !self.config.crt_enabled && !self.config.gb_enabled && self.config.fps_mode == FpsMode::Fps120 {
-                        0
-                    } else if self.config.crt_enabled && !self.config.gb_enabled {
-                        1
-                    } else {
-                        2
-                    };
-                    if let Some(pick) = segmented_control(
-                        ui,
-                        "play_profile_seg",
-                        &["Fluido", "Retro CRT", "Custom"],
-                        prof_idx,
-                        p,
-                    ) {
-                        match pick {
-                            0 => {
-                                self.config.fps_mode = FpsMode::Fps120;
-                                self.config.crt_enabled = false;
-                                self.config.gb_enabled = false;
-                                let _ = self.config.save();
-                                let _ = ModsManager::sync_with_config(&self.config);
-                                self.notify("Perfil Fluido 120 FPS aplicado.", false);
-                            }
-                            1 => {
-                                self.config.fps_mode = FpsMode::Fps60;
-                                self.config.crt_enabled = true;
-                                self.config.gb_enabled = false;
-                                let _ = self.config.save();
-                                let _ = ModsManager::sync_with_config(&self.config);
-                                self.notify("Perfil Retro CRT aplicado.", false);
-                            }
-                            _ => {}
-                        }
-                    }
-                });
-
+                ui.add_space(12.0);
+                section_kicker(ui, "PERFIL VISUAL", p.text_muted);
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                let prof_idx = if !self.config.crt_enabled && !self.config.gb_enabled && self.config.fps_mode == FpsMode::Fps120 {
+                    0
+                } else if self.config.crt_enabled && !self.config.gb_enabled {
+                    1
+                } else {
+                    2
+                };
+                if let Some(pick) = segmented_control(
+                    ui,
+                    "play_profile_seg",
+                    &["Fluido 120 FPS", "Retro CRT", "Custom"],
+                    prof_idx,
+                    p,
+                ) {
+                    match pick {
+                        0 => {
+                            self.config.fps_mode = FpsMode::Fps120;
+                            self.config.crt_enabled = false;
+                            self.config.gb_enabled = false;
+                            let _ = self.config.save();
+                            let _ = ModsManager::sync_with_config(&self.config);
+                            self.notify("Perfil Fluido 120 FPS aplicado.", false);
+                        }
+                        1 => {
+                            self.config.fps_mode = FpsMode::Fps60;
+                            self.config.crt_enabled = true;
+                            self.config.gb_enabled = false;
+                            let _ = self.config.save();
+                            let _ = ModsManager::sync_with_config(&self.config);
+                            self.notify("Perfil Retro CRT aplicado.", false);
+                        }
+                        _ => {}
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal_wrapped(|ui| {
                     let shader_label = match (self.config.crt_enabled, self.config.gb_enabled) {
                         (true, true) => "Filtros: CRT + DMG",
                         (true, false) => "Filtro: CRT Retro",
                         (false, true) => "Filtro: Game Boy DMG",
                         (false, false) => "Filtros: Nativos",
                     };
-                    ui.label(RichText::new(shader_label).size(11.0).color(p.text_muted));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if action_pill_button(ui, "Shaders", false, p).clicked() {
-                            self.switch_tab(Tab::Shaders);
-                        }
-                    });
+                    badge_chip(ui, shader_label, p.accent_secondary, p);
+                    badge_chip(ui, self.config.renderer_backend.label(), p.accent_primary, p);
+                });
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if action_pill_button(ui, "Configurar Shaders", false, p).clicked() {
+                        self.switch_tab(Tab::Shaders);
+                    }
+                    if action_pill_button(ui, "Ajustes PC / Motor", false, p).clicked() {
+                        self.switch_tab(Tab::Settings);
+                    }
                 });
             });
         });
@@ -1949,6 +2007,55 @@ impl LauncherApp {
                 }
                 self.bin_integrity = self.cache.verify_bin_hashes_offline(&bdir);
                 self.recorded_bin_pack = true;
+            }
+        });
+
+        ui.add_space(10.0);
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "SPRITES POKÉMON PROPIOS DEL LAUNCHER (1..=1025)", p.accent_primary);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Descarga y guarda los 1,025 sprites Pokémon locales en sprites/pokemon/ para mostrar tu equipo en Ficha de Entrenador sin depender de archivos externos.")
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+            ui.add_space(8.0);
+            let prog = self.sprite_pack_state.lock().map(|g| g.clone()).unwrap_or_default();
+            if prog.running {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+                let frac = (prog.done as f32 / (prog.total.max(1) as f32)).clamp(0.0, 1.0);
+                animated_progress_bar(
+                    ui,
+                    frac,
+                    &format!("Descargando {}/{} sprites Pokémon ({:.0}%)...", prog.done, prog.total, frac * 100.0),
+                    p,
+                );
+            } else {
+                if prog.finished_msg.is_some() {
+                    self.cached_pkmn_count =
+                        pkmn_sprites::count_cached_base_sprites(&pkmn_sprites::sprites_root_dir());
+                }
+                ui.horizontal_wrapped(|ui| {
+                    badge_chip(
+                        ui,
+                        &format!("En caché local: {}/1025", self.cached_pkmn_count),
+                        if self.cached_pkmn_count >= 1025 { p.accent_green } else { p.accent_primary },
+                        p,
+                    );
+                    if action_pill_button(ui, "Descargar Pack 1025 Sprites Pokémon", true, p).clicked() {
+                        pkmn_sprites::start_bulk_download_1025(Arc::clone(&self.sprite_pack_state));
+                    }
+                    if action_pill_button(ui, "Abrir sprites/", false, p).clicked() {
+                        let root = pkmn_sprites::sprites_root_dir();
+                        let _ = std::fs::create_dir_all(&root);
+                        let _ = std::process::Command::new("explorer").arg(root).spawn();
+                    }
+                });
+                if let Some(msg) = &prog.finished_msg {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(msg).size(11.5).color(p.accent_green).strong());
+                }
             }
         });
     }

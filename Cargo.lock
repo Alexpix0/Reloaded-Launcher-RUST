@@ -2314,7 +2314,7 @@ version = "0.1.0"
 
 [[package]]
 name = "reloaded-launcher"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cc",
  "crc32fast",

@@ -550,7 +550,7 @@ pub fn animated_play_button(
     palette: &ThemePalette,
 ) -> egui::Response {
     let width = ui.available_width();
-    let size = Vec2::new(width, 50.0);
+    let size = Vec2::new(width, 62.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
 
@@ -620,7 +620,7 @@ pub fn animated_play_button(
 
         painter.rect_stroke(draw_rect, 10.0, Stroke::new(1.5 + hover_t * 0.5, border));
 
-        let font_id = egui::FontId::proportional(15.5);
+        let font_id = egui::FontId::proportional(16.0);
         let galley = painter.layout_no_wrap(label.to_string(), font_id, txt_col);
         let tri_space = if !is_running && enabled { 22.0 } else { 0.0 };
         let total_w = galley.size().x + tri_space;
@@ -650,10 +650,10 @@ pub fn animated_play_button(
 pub fn action_pill_button(ui: &mut egui::Ui, text: &str, active: bool, palette: &ThemePalette) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         text.to_string(),
-        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(12.5),
         Color32::WHITE,
     );
-    let desired = Vec2::new(galley.size().x + 20.0, 28.0);
+    let desired = Vec2::new(galley.size().x + 26.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
 
@@ -679,13 +679,13 @@ pub fn action_pill_button(ui: &mut egui::Ui, text: &str, active: bool, palette: 
                 lerp_color(palette.text_secondary, palette.text_primary, hover_t),
             )
         };
-        painter.rect_filled(rect, 7.0, bg);
-        painter.rect_stroke(rect, 7.0, Stroke::new(if active { 1.2 } else { 1.0_f32 }, border));
+        painter.rect_filled(rect, 8.0, bg);
+        painter.rect_stroke(rect, 8.0, Stroke::new(if active { 1.2 } else { 1.0_f32 }, border));
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             text,
-            egui::FontId::proportional(12.0),
+            egui::FontId::proportional(12.5),
             fg,
         );
     }
@@ -866,7 +866,7 @@ pub fn segmented_control(
     if options.is_empty() {
         return None;
     }
-    let font = egui::FontId::proportional(11.5);
+    let font = egui::FontId::proportional(12.0);
     let widths: Vec<f32> = options
         .iter()
         .map(|s| {
@@ -875,11 +875,11 @@ pub fn segmented_control(
                 .layout_no_wrap((*s).to_string(), font.clone(), Color32::WHITE)
                 .size()
                 .x;
-            (tw + 20.0).max(52.0)
+            (tw + 22.0).max(56.0)
         })
         .collect();
     let total_w: f32 = widths.iter().sum::<f32>() + 6.0;
-    let h = 30.0;
+    let h = 36.0;
     let (track, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
 
     let safe_sel = selected.min(options.len() - 1);
@@ -891,32 +891,46 @@ pub fn segmented_control(
         target_x += *w;
     }
     let target_w = widths[safe_sel];
-    let anim_x = ui
-        .ctx()
-        .animate_value_with_time(egui::Id::new((id_salt, "seg_x")), target_x, 0.16);
-    let anim_w = ui
-        .ctx()
-        .animate_value_with_time(egui::Id::new((id_salt, "seg_w")), target_w, 0.16);
 
-    let pill_fill = lerp_color(palette.accent_primary, palette.accent_secondary, 0.25);
+    let state_id = egui::Id::new((id_salt, "seg_anim"));
+    let (mut cur_x, mut cur_w): (f32, f32) = ui
+        .ctx()
+        .data_mut(|d| *d.get_temp_mut_or(state_id, (target_x, target_w)));
+    if (cur_x - target_x).abs() > 0.5 || (cur_w - target_w).abs() > 0.5 {
+        // Si cambió de ancho o posición bruscamente (resize/scroll), saltamos si distancia es enorme.
+        if (cur_x - target_x).abs() > track.width() {
+            cur_x = target_x;
+            cur_w = target_w;
+        } else {
+            cur_x += (target_x - cur_x) * 0.28;
+            cur_w += (target_w - cur_w) * 0.28;
+            ui.ctx().request_repaint();
+        }
+    } else {
+        cur_x = target_x;
+        cur_w = target_w;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, (cur_x, cur_w)));
+
+    let pill_fill = lerp_color(palette.accent_primary, palette.accent_secondary, 0.20);
     if ui.is_rect_visible(track) {
         let p = ui.painter();
-        p.rect_filled(track, 8.0, palette.bg_control);
-        p.rect_stroke(track, 8.0, Stroke::new(1.0_f32, palette.border_subtle));
+        p.rect_filled(track, 9.0, palette.bg_control);
+        p.rect_stroke(track, 9.0, Stroke::new(1.0_f32, palette.border_subtle));
 
         let pill_rect = Rect::from_min_size(
-            Pos2::new(anim_x, track.top() + 3.0),
-            Vec2::new(anim_w, h - 6.0),
+            Pos2::new(cur_x, track.top() + 3.0),
+            Vec2::new(cur_w, h - 6.0),
         );
-        p.rect_filled(pill_rect, 6.0, pill_fill);
+        p.rect_filled(pill_rect, 7.0, pill_fill);
     }
 
     let mut clicked = None;
-    let mut cur_x = track.left() + 3.0;
+    let mut item_x = track.left() + 3.0;
     let pill_fg = contrast_on(pill_fill);
     for (i, (&opt, &w)) in options.iter().zip(widths.iter()).enumerate() {
         let seg_rect =
-            Rect::from_min_size(Pos2::new(cur_x, track.top() + 3.0), Vec2::new(w, h - 6.0));
+            Rect::from_min_size(Pos2::new(item_x, track.top() + 3.0), Vec2::new(w, h - 6.0));
         let resp = ui.interact(seg_rect, ui.make_persistent_id((id_salt, i)), Sense::click());
         if resp.clicked() {
             clicked = Some(i);
@@ -926,7 +940,7 @@ pub fn segmented_control(
             let fg = if i == safe_sel {
                 pill_fg
             } else {
-                lerp_color(palette.text_muted, palette.text_primary, hover_t)
+                lerp_color(palette.text_secondary, palette.text_primary, hover_t)
             };
             ui.painter().text(
                 seg_rect.center(),
@@ -936,7 +950,7 @@ pub fn segmented_control(
                 fg,
             );
         }
-        cur_x += w;
+        item_x += w;
     }
 
     clicked

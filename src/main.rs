@@ -9,6 +9,7 @@ mod lan_server;
 mod mods_manager;
 mod online_diag;
 mod online_sync;
+mod pkmn_sprites;
 mod runner;
 mod saves;
 mod stats;
@@ -77,6 +78,7 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_decorations(false)
+            .with_transparent(false)
             .with_icon(icon_data)
             .with_inner_size(initial_size)
             .with_min_inner_size(Vec2::new(820.0, 560.0))

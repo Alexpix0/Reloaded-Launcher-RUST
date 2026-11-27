@@ -5,6 +5,7 @@ target
 
 # Game data and assets (Strict Clean-room: user supplies their own game files)
 game/
+sprites/
 *.zip
 *.7z
 *.rar

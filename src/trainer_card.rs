@@ -26,6 +26,10 @@ struct LauncherCardJson {
     #[serde(default)]
     prota_index: i32,
     #[serde(default)]
+    prota_vestuario: i32,
+    #[serde(default)]
+    char2: i32,
+    #[serde(default)]
     sprite_id: i32,
     #[serde(default)]
     party: Vec<PartyMonInfo>,
@@ -97,47 +101,81 @@ fn game_root(game_path: &Path) -> PathBuf {
     }
 }
 
-/// Resuelve el sprite de entrenador preferido en `/game/data/`.
+/// Resuelve el sprite de entrenador real en `/game/data/`.
+/// Nunca inventa entrenadores aleatorios si aún no se ha capturado el `launcher_card`.
 fn resolve_trainer_sprite(
     data_dir: &Path,
+    slot: u16,
     card_matches: bool,
     prota_index: i32,
-    sprite_id: i32,
+    prota_vestuario: i32,
+    char2: i32,
 ) -> Option<PathBuf> {
+    if !card_matches {
+        return None;
+    }
     let partidas_dir = data_dir.join("partidas");
-    if card_matches {
+    let trainer_dir = data_dir.join("trainer");
+
+    // Personaje personalizado (`prota_index == 10`): usar sprite vivo exportado desde OpenGMK.
+    if prota_index == 10 {
+        let slot_png = partidas_dir.join(format!("launcher_trainer_{}.png", slot));
+        if slot_png.is_file() {
+            return Some(slot_png);
+        }
         let exported = partidas_dir.join("launcher_trainer.png");
         if exported.is_file() {
             return Some(exported);
         }
+        if char2 > 0 {
+            let custom_gif = trainer_dir.join(format!("{}.gif", char2));
+            if custom_gif.is_file() {
+                return Some(custom_gif);
+            }
+        }
+        return None;
     }
-    let trainer_dir = data_dir.join("trainer");
-    let mut candidates = Vec::new();
-    if sprite_id > 0 {
-        candidates.push(trainer_dir.join(format!("{}.gif", sprite_id)));
+
+    // Protagonistas base (`prota_index` 0..=9 -> `trainer/{1000 + prota_index}[_vestuario].gif`).
+    if (0..=9).contains(&prota_index) {
+        let base_id = 1000 + prota_index;
+        if prota_vestuario > 1 {
+            let outfit_gif = trainer_dir.join(format!("{}_{}.gif", base_id, prota_vestuario));
+            if outfit_gif.is_file() {
+                return Some(outfit_gif);
+            }
+        }
+        let base_gif = trainer_dir.join(format!("{}.gif", base_id));
+        if base_gif.is_file() {
+            return Some(base_gif);
+        }
     }
-    if prota_index > 0 {
-        candidates.push(trainer_dir.join(format!("{}.gif", prota_index)));
-        candidates.push(trainer_dir.join(format!("{}.gif", prota_index + 1)));
+
+    let slot_png = partidas_dir.join(format!("launcher_trainer_{}.png", slot));
+    if slot_png.is_file() {
+        return Some(slot_png);
     }
-    candidates.push(trainer_dir.join("1.gif"));
-    candidates.into_iter().find(|p| p.is_file())
+    let exported = partidas_dir.join("launcher_trainer.png");
+    if exported.is_file() {
+        return Some(exported);
+    }
+    None
 }
 
-/// Resuelve el icono `.gif` para una especie Pokémon en `/game/data/caja/`, `pkmn_shiny/` o `pkmn/`.
+/// Resuelve el sprite Pokémon priorizando la caché propia del launcher (1..=1025)
+/// y luego `/game/data/pkmn_shiny/` o `/game/data/pkmn/` (evitando fondos de `/caja/`).
 pub fn resolve_pokemon_sprite(data_dir: &Path, species: i32, shiny: bool) -> Option<PathBuf> {
     if species <= 0 {
         return None;
+    }
+    if let Some(owned) = crate::pkmn_sprites::local_sprite_path(species, shiny) {
+        return Some(owned);
     }
     if shiny {
         let p = data_dir.join("pkmn_shiny").join(format!("{}.gif", species));
         if p.is_file() {
             return Some(p);
         }
-    }
-    let caja = data_dir.join("caja").join(format!("{}.gif", species));
-    if caja.is_file() {
-        return Some(caja);
     }
     let normal = data_dir.join("pkmn").join(format!("{}.gif", species));
     if normal.is_file() {
@@ -156,8 +194,9 @@ impl TrainerSnapshot {
             .ok()
             .and_then(|b| parse_reloaded_nfo(&b));
 
-        let card: Option<LauncherCardJson> = fs::read_to_string(partidas_dir.join("launcher_card.json"))
+        let card: Option<LauncherCardJson> = fs::read_to_string(partidas_dir.join(format!("launcher_card_{}.json", slot)))
             .ok()
+            .or_else(|| fs::read_to_string(partidas_dir.join("launcher_card.json")).ok())
             .and_then(|s| serde_json::from_str(&s).ok());
 
         let card_matches = match (&card, &nfo) {
@@ -184,7 +223,17 @@ impl TrainerSnapshot {
         } else {
             -1
         };
-        let sprite_id = if card_matches {
+        let prota_vestuario = if card_matches {
+            card.as_ref().map(|c| c.prota_vestuario).unwrap_or(1)
+        } else {
+            1
+        };
+        let char2 = if card_matches {
+            card.as_ref().map(|c| c.char2).unwrap_or(0)
+        } else {
+            0
+        };
+        let _sprite_id = if card_matches {
             card.as_ref().map(|c| c.sprite_id).unwrap_or(-1)
         } else {
             nfo.as_ref().map(|n| n.sprite_id).unwrap_or(-1)
@@ -203,7 +252,14 @@ impl TrainerSnapshot {
             Vec::new()
         };
 
-        let trainer_sprite_path = resolve_trainer_sprite(&data_dir, card_matches, prota_index, sprite_id);
+        let trainer_sprite_path = resolve_trainer_sprite(
+            &data_dir,
+            slot,
+            card_matches,
+            prota_index,
+            prota_vestuario,
+            char2,
+        );
 
         TrainerSnapshot {
             slot,
@@ -233,15 +289,28 @@ struct CachedSprite {
 #[derive(Default)]
 pub struct SpriteAnimatorCache {
     entries: HashMap<PathBuf, Option<CachedSprite>>,
+    started_at: HashMap<PathBuf, f64>,
 }
 
 impl SpriteAnimatorCache {
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.started_at.clear();
     }
 
-    /// Devuelve el `TextureId` animado actual y sus dimensiones originales en píxeles.
-    pub fn get_texture(&mut self, ctx: &egui::Context, path: &Path, time_secs: f64) -> Option<(egui::TextureId, [usize; 2])> {
+    pub fn reset_play_once(&mut self) {
+        self.started_at.clear();
+    }
+
+    /// Devuelve `(TextureId, [w, h], sigue_animando)`.
+    /// Si `loop_anim == false` (ej. GIF de entrenador), se reproduce una sola vez y queda pausado en el último frame.
+    pub fn get_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        time_secs: f64,
+        loop_anim: bool,
+    ) -> Option<(egui::TextureId, [usize; 2], bool)> {
         let modified = fs::metadata(path).ok().and_then(|m| m.modified().ok());
         let needs_reload = match self.entries.get(path) {
             Some(Some(cached)) => cached.modified != modified,
@@ -252,6 +321,7 @@ impl SpriteAnimatorCache {
         if needs_reload {
             let loaded = decode_sprite_to_textures(ctx, path, modified);
             self.entries.insert(path.to_path_buf(), loaded);
+            self.started_at.remove(path);
         }
 
         let sprite = self.entries.get(path)?.as_ref()?;
@@ -259,17 +329,30 @@ impl SpriteAnimatorCache {
             return None;
         }
         if sprite.frames.len() == 1 || sprite.total_duration <= 0.0 {
-            return Some((sprite.frames[0].texture.id(), sprite.size));
+            return Some((sprite.frames[0].texture.id(), sprite.size, false));
         }
 
-        let mut t = time_secs % sprite.total_duration;
+        let start = *self.started_at.entry(path.to_path_buf()).or_insert(time_secs);
+        let elapsed = (time_secs - start).max(0.0);
+
+        if !loop_anim && elapsed >= sprite.total_duration {
+            let last = sprite.frames.last()?;
+            return Some((last.texture.id(), sprite.size, false));
+        }
+
+        let mut t = if loop_anim {
+            elapsed % sprite.total_duration
+        } else {
+            elapsed
+        };
         for frame in &sprite.frames {
             if t <= frame.delay_secs {
-                return Some((frame.texture.id(), sprite.size));
+                return Some((frame.texture.id(), sprite.size, true));
             }
             t -= frame.delay_secs;
         }
-        Some((sprite.frames[0].texture.id(), sprite.size))
+        let last = sprite.frames.last()?;
+        Some((last.texture.id(), sprite.size, loop_anim))
     }
 }
 
@@ -392,10 +475,10 @@ mod tests {
         let base = std::env::temp_dir().join("reloaded_trainer_card_test_v1");
         let _ = fs::remove_dir_all(&base);
         let partidas = base.join("data").join("partidas");
-        let caja = base.join("data").join("caja");
+        let pkmn = base.join("data").join("pkmn");
         let trainer = base.join("data").join("trainer");
         fs::create_dir_all(&partidas).unwrap();
-        fs::create_dir_all(&caja).unwrap();
+        fs::create_dir_all(&pkmn).unwrap();
         fs::create_dir_all(&trainer).unwrap();
 
         fs::write(
@@ -404,12 +487,12 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            partidas.join("launcher_card.json"),
-            r#"{"slot":2,"trainer_name":"Angelo","prota_index":1,"sprite_id":1001,"party":[{"species":6,"level":55,"shiny":false},{"species":25,"level":42,"shiny":true}]}"#,
+            partidas.join("launcher_card_2.json"),
+            r#"{"slot":2,"trainer_name":"Angelo","prota_index":1,"prota_vestuario":1,"sprite_id":1001,"party":[{"species":6,"level":55,"shiny":false},{"species":25,"level":42,"shiny":true}]}"#,
         )
         .unwrap();
-        fs::write(trainer.join("1.gif"), b"GIF89a").unwrap();
-        fs::write(caja.join("6.gif"), b"GIF89a").unwrap();
+        fs::write(trainer.join("1001.gif"), b"GIF89a").unwrap();
+        fs::write(pkmn.join("6.gif"), b"GIF89a").unwrap();
 
         let snap = TrainerSnapshot::load_for_slot(&base, 2);
         assert_eq!(snap.slot, 2);
@@ -419,7 +502,10 @@ mod tests {
         assert_eq!(snap.party.len(), 2);
         assert_eq!(snap.party[0].species, 6);
         assert_eq!(snap.party[1].level, 42);
-        assert!(snap.trainer_sprite_path.is_some());
+        assert_eq!(
+            snap.trainer_sprite_path.as_deref(),
+            Some(trainer.join("1001.gif").as_path())
+        );
         assert!(resolve_pokemon_sprite(&base.join("data"), 6, false).is_some());
 
         let _ = fs::remove_dir_all(&base);
