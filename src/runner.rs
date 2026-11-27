@@ -435,6 +435,7 @@ impl EngineSupervisor {
     /// Lanza el motor de forma desacoplada con supervisión activa y captura de logs en vivo
     pub fn launch(&mut self, config: &LauncherConfig) -> Result<(), String> {
         let runner_exe = Self::verify_launch_integrity(config)?;
+        let _ = crate::win_opt::pin_high_perf_gpu_for_exe(&runner_exe);
         let game_file = Self::resolve_game_file(config);
         let mut cmd = Self::build_command(&runner_exe, &game_file, config);
         if !config.show_console {
@@ -456,6 +457,7 @@ impl EngineSupervisor {
         let logs_buf = Arc::clone(&self.online_logs);
 
         thread::spawn(move || {
+            let _power_guard = crate::win_opt::enable_temp_high_performance();
             let start = Instant::now();
             let mut child: Child = match cmd.spawn() {
                 Ok(c) => c,

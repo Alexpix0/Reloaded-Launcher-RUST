@@ -1,5 +1,7 @@
 use crc32fast::Hasher;
+use reloaded_cleanroom::save;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
@@ -11,6 +13,8 @@ pub struct AssetCache {
     pub is_validated: bool,
     pub validation_timestamp: i64,
     pub asset_count: usize,
+    #[serde(default)]
+    pub bin_sha256: BTreeMap<String, String>,
 }
 
 impl Default for AssetCache {
@@ -20,6 +24,7 @@ impl Default for AssetCache {
             is_validated: false,
             validation_timestamp: 0,
             asset_count: 0,
+            bin_sha256: BTreeMap::new(),
         }
     }
 }
@@ -77,5 +82,43 @@ impl AssetCache {
             .unwrap_or_default()
             .as_secs() as i64;
         self.save()
+    }
+
+    /// Calcula y guarda SHA-256 offline de motores y DLLs ANGLE en `bin/` para verificación instantánea sin red.
+    pub fn record_bin_hashes(&mut self, bin_dir: &Path) -> usize {
+        let targets = [
+            "gm8emulator.exe",
+            "gm8emulator-online.exe",
+            "libEGL.dll",
+            "libGLESv2.dll",
+            "d3dcompiler_47.dll",
+            "libz.dll",
+            "rosynch7.dll",
+        ];
+        let mut count = 0usize;
+        for name in targets {
+            let p = bin_dir.join(name);
+            if let Ok(bytes) = fs::read(&p) {
+                self.bin_sha256.insert(name.to_string(), save::digest_bytes(&bytes).to_string());
+                count += 1;
+            }
+        }
+        let _ = self.save();
+        count
+    }
+
+    /// Valida de forma 100% offline que los binarios/DLLs presentes coincidan con los hashes registrados.
+    pub fn verify_bin_hashes_offline(&self, bin_dir: &Path) -> (usize, usize) {
+        let mut ok = 0usize;
+        let mut total = 0usize;
+        for (name, expected) in &self.bin_sha256 {
+            total += 1;
+            if let Ok(bytes) = fs::read(bin_dir.join(name)) {
+                if save::digest_bytes(&bytes).to_string() == *expected {
+                    ok += 1;
+                }
+            }
+        }
+        (ok, total)
     }
 }

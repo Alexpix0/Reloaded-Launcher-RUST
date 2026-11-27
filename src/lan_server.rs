@@ -54,6 +54,7 @@ struct ServerShared {
     peers: Mutex<HashMap<u64, PeerConn>>,
     /// Maps (requester_id, target_id) and inverse notifications for WCANCEL.
     pending_reqs: Mutex<HashMap<(u64, u64), Instant>>,
+    share_coop_save: AtomicBool,
     logs: Mutex<VecDeque<String>>,
 }
 
@@ -156,6 +157,7 @@ impl LanServerHandle {
             bin_dir,
             peers: Mutex::new(HashMap::new()),
             pending_reqs: Mutex::new(HashMap::new()),
+            share_coop_save: AtomicBool::new(false),
             logs: Mutex::new(VecDeque::new()),
         });
         shared.push_log(format!(
@@ -243,6 +245,19 @@ impl LanServerHandle {
             peers.clear();
         }
         self.shared.push_log("Sala LAN detenida.");
+    }
+
+    pub fn set_share_coop_save(&self, enabled: bool) {
+        self.shared.share_coop_save.store(enabled, Ordering::Relaxed);
+        self.shared.push_log(if enabled {
+            "Compartir partida co-op LAN: ACTIVADO (opt-in)."
+        } else {
+            "Compartir partida co-op LAN: DESACTIVADO."
+        });
+    }
+
+    pub fn share_coop_save(&self) -> bool {
+        self.shared.share_coop_save.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> LanServerSnapshot {
@@ -529,6 +544,36 @@ fn handle_client(shared: Arc<ServerShared>, id: u64, stream: TcpStream, addr: So
                             let _ = w.flush();
                         }
                     }
+                    "GET_MODS_ZIP" => {
+                        let sent = shared
+                            .game_dir
+                            .as_ref()
+                            .and_then(|d| build_mods_zip_bytes(&d.join("mods")))
+                            .map(|bytes| send_blob(&write_stream, "MODS_OK", &bytes))
+                            .unwrap_or(false);
+                        if !sent {
+                            let mut w = &write_stream;
+                            let _ = w.write_all(b"MODS_MISSING\n");
+                            let _ = w.flush();
+                        }
+                    }
+                    "GET_COOP_SAVE" => {
+                        let sent = if shared.share_coop_save.load(Ordering::Relaxed) {
+                            shared
+                                .game_dir
+                                .as_ref()
+                                .and_then(|d| build_coop_save_zip_bytes(d))
+                                .map(|bytes| send_blob(&write_stream, "COOP_SAVE_OK", &bytes))
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if !sent {
+                            let mut w = &write_stream;
+                            let _ = w.write_all(b"COOP_SAVE_MISSING\n");
+                            let _ = w.flush();
+                        }
+                    }
                     "WEND" | "BYE" => break,
                     _ => {
                         if cmd == "MSG" || cmd == "IN" || cmd == "SUM" {
@@ -662,6 +707,184 @@ pub fn fetch_online_assets_from_lan(
     } else {
         Ok(format!("Recibido por LAN sin internet: {}.", got.join(" + ")))
     }
+}
+
+fn build_mods_zip_bytes(mods_dir: &Path) -> Option<Vec<u8>> {
+    if !mods_dir.is_dir() {
+        return None;
+    }
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut stack = vec![mods_dir.to_path_buf()];
+    let mut total_bytes = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                if let (Ok(rel), Ok(bytes)) = (p.strip_prefix(mods_dir), fs::read(&p)) {
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    if total_bytes > 24 * 1024 * 1024 {
+                        return None;
+                    }
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    files.push((rel_str, bytes));
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (rel, bytes) in files {
+            zip.start_file(rel, opts).ok()?;
+            zip.write_all(&bytes).ok()?;
+        }
+        zip.finish().ok()?;
+    }
+    Some(cursor.into_inner())
+}
+
+fn build_coop_save_zip_bytes(game_dir: &Path) -> Option<Vec<u8>> {
+    let saves = crate::saves::SaveManager::scan_saves(game_dir);
+    let newest = saves.into_iter().max_by_key(|s| s.last_modified)?;
+    let sav_bytes = fs::read(&newest.path).ok()?;
+    let rel_sav = newest
+        .path
+        .strip_prefix(game_dir)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file(&rel_sav, opts).ok()?;
+        zip.write_all(&sav_bytes).ok()?;
+        let nfo = game_dir.join("data").join("partidas").join(format!("reloaded{}.nfo", newest.slot));
+        if nfo.is_file() {
+            if let Ok(nfo_bytes) = fs::read(&nfo) {
+                let rel_nfo = format!("data/partidas/reloaded{}.nfo", newest.slot);
+                zip.start_file(rel_nfo, opts).ok()?;
+                zip.write_all(&nfo_bytes).ok()?;
+            }
+        }
+        zip.finish().ok()?;
+    }
+    Some(cursor.into_inner())
+}
+
+/// Descarga e instala la carpeta `/mods` compartida por el host LAN.
+pub fn sync_mods_from_lan(server_addr: &str, game_path: &Path) -> Result<String, String> {
+    let addr: SocketAddr = server_addr
+        .trim()
+        .to_socket_addrs()
+        .map_err(|e| format!("Dirección LAN inválida '{}': {}", server_addr, e))?
+        .next()
+        .ok_or_else(|| "Sin dirección IP válida.".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("No se pudo conectar a {}: {}", addr, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+
+    let game_dir = if game_path.is_file() {
+        game_path.parent().unwrap_or_else(|| Path::new("."))
+    } else {
+        game_path
+    };
+
+    let Some(bytes) = fetch_one_blob(&mut reader, &mut stream, "GET_MODS_ZIP", "MODS_OK")? else {
+        let _ = stream.write_all(b"BYE\n");
+        return Err("El host LAN no tiene mods personalizados en /mods.".to_string());
+    };
+    let _ = stream.write_all(b"BYE\n");
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("ZIP de mods inválido: {}", e))?;
+    let mods_root = game_dir.join("mods");
+    let _ = fs::create_dir_all(&mods_root);
+    let mut count = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out = mods_root.join(rel);
+        if entry.is_dir() {
+            let _ = fs::create_dir_all(&out);
+        } else {
+            if let Some(parent) = out.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            crate::saves::atomic_write_file(&out, &buf).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+    }
+    Ok(format!("{} archivo(s) de mods sincronizados por LAN.", count))
+}
+
+/// Descarga la partida co-op más reciente del host LAN (solo si el host activó el permiso).
+pub fn fetch_coop_save_from_lan(
+    server_addr: &str,
+    game_path: &Path,
+    backups_dir: &Path,
+) -> Result<String, String> {
+    let addr: SocketAddr = server_addr
+        .trim()
+        .to_socket_addrs()
+        .map_err(|e| format!("Dirección LAN inválida '{}': {}", server_addr, e))?
+        .next()
+        .ok_or_else(|| "Sin dirección IP válida.".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("No se pudo conectar a {}: {}", addr, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+
+    let game_dir = if game_path.is_file() {
+        game_path.parent().unwrap_or_else(|| Path::new("."))
+    } else {
+        game_path
+    };
+
+    let Some(bytes) = fetch_one_blob(&mut reader, &mut stream, "GET_COOP_SAVE", "COOP_SAVE_OK")? else {
+        let _ = stream.write_all(b"BYE\n");
+        return Err("El host LAN no ha activado compartir partida co-op o no tiene partidas.".to_string());
+    };
+    let _ = stream.write_all(b"BYE\n");
+
+    let _ = crate::saves::SaveManager::backup_all_active_saves(game_dir, backups_dir);
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("ZIP co-op inválido: {}", e))?;
+    let mut written = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out = game_dir.join(&rel);
+        if let Some(parent) = out.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        crate::saves::atomic_write_file(&out, &buf).map_err(|e| e.to_string())?;
+        written.push(rel.to_string_lossy().to_string());
+    }
+    Ok(format!("Partida co-op recibida (backup previo creado): {}.", written.join(", ")))
 }
 
 fn register_peer(shared: &Arc<ServerShared>, id: u64, name: &str, room: &str, stream: &TcpStream) {
@@ -817,6 +1040,7 @@ mod tests {
             parse_server_line(ack2.trim_end().as_bytes()).unwrap(),
             Some(ServerEvent::Ok { id: 2 })
         );
+        std::thread::sleep(Duration::from_millis(25));
 
         // Jugador 1 envía WPOS y Jugador 2 recibe WP válido según reloaded_cleanroom::roz
         let pos_cmd = ClientCommand::Position(SelfPosition {
@@ -951,6 +1175,51 @@ mod tests {
         assert_eq!(fs::read(client_game.join("musica.sf2")).unwrap(), b"FAKE_SF2");
         assert_eq!(fs::read(client_bin.join("gm8emulator-online.exe")).unwrap(), b"MZ_ONLINE_EXE");
         assert_eq!(fs::read(client_bin.join("libEGL.dll")).unwrap(), b"FAKE_EGL");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lan_server_shares_mods_and_opt_in_coop_save_only_when_enabled() {
+        let base = std::env::temp_dir().join("reloaded_lan_mods_coop_test");
+        let host_game = base.join("host_game");
+        let client_game = base.join("client_game");
+        let client_backups = base.join("client_backups");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(host_game.join("mods/mi_mod")).unwrap();
+        fs::create_dir_all(host_game.join("data/partidas")).unwrap();
+        fs::create_dir_all(&client_game).unwrap();
+        fs::create_dir_all(&client_backups).unwrap();
+
+        fs::write(host_game.join("mods/mi_mod/mod.ini"), b"[mod]\nname=Test\n").unwrap();
+        fs::write(host_game.join("Partida2.sav"), b"COOP_SAVE_DATA").unwrap();
+        fs::write(host_game.join("data/partidas/reloaded2.nfo"), b"Ash\n10\n5\nVilla\n0\n01:00\n20261127\n").unwrap();
+
+        let srv = LanServerHandle::start(
+            0,
+            "casa".to_string(),
+            "Alex".to_string(),
+            Some(host_game),
+            None,
+            false,
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", srv.port);
+
+        // Mods se transfieren sin internet
+        let mod_msg = sync_mods_from_lan(&addr, &client_game).unwrap();
+        assert!(mod_msg.contains("1"));
+        assert!(client_game.join("mods/mi_mod/mod.ini").is_file());
+
+        // Por defecto, compartir partida co-op está desactivado
+        assert!(fetch_coop_save_from_lan(&addr, &client_game, &client_backups).is_err());
+
+        // Activando opt-in explícito permite recibir el save y crea .nfo
+        srv.set_share_coop_save(true);
+        let save_msg = fetch_coop_save_from_lan(&addr, &client_game, &client_backups).unwrap();
+        assert!(save_msg.contains("Partida2.sav"));
+        assert_eq!(fs::read(client_game.join("Partida2.sav")).unwrap(), b"COOP_SAVE_DATA");
+        assert!(client_game.join("data/partidas/reloaded2.nfo").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

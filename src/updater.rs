@@ -54,25 +54,32 @@ fn fetch_latest_sync() -> Result<ReleaseInfo, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let script = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                      $ProgressPreference = 'SilentlyContinue'; \
-                      $r = Invoke-RestMethod -Headers @{ 'User-Agent' = 'ReloadedLauncher' } \
-                      -Uri 'https://api.github.com/repos/Alexpix0/Reloaded-Launcher-RUST/releases/latest' -TimeoutSec 10; \
-                      $r | ConvertTo-Json -Depth 5 -Compress";
+        let json_body = crate::win_opt::http_get_https(
+            "api.github.com",
+            443,
+            "/repos/Alexpix0/Reloaded-Launcher-RUST/releases/latest",
+        )
+        .or_else(|_| {
+            let script = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                          $ProgressPreference = 'SilentlyContinue'; \
+                          $r = Invoke-RestMethod -Headers @{ 'User-Agent' = 'ReloadedLauncher' } \
+                          -Uri 'https://api.github.com/repos/Alexpix0/Reloaded-Launcher-RUST/releases/latest' -TimeoutSec 10; \
+                          $r | ConvertTo-Json -Depth 5 -Compress";
 
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("No se pudo consultar GitHub: {}", e))?;
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("No se pudo consultar GitHub: {}", e))?;
 
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Error consultando Releases: {}", err.trim()));
-        }
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("Error consultando Releases: {}", err.trim()));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        })?;
 
-        let json_str = String::from_utf8_lossy(&out.stdout);
-        let val: serde_json::Value = serde_json::from_str(json_str.trim())
+        let val: serde_json::Value = serde_json::from_str(json_body.trim())
             .map_err(|e| format!("Respuesta JSON inválida de GitHub: {}", e))?;
 
         let tag = val["tag_name"].as_str().unwrap_or("v0.0.0").to_string();

@@ -75,11 +75,19 @@ fn encode_ico(sizes: &[u32]) -> Vec<u8> {
 
 fn main() {
     println!("cargo:rerun-if-changed=src/app_icon.rs");
+    println!("cargo:rerun-if-changed=native/win_opt.c");
     println!("cargo:rerun-if-changed=build.rs");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+
+    cc::Build::new()
+        .file("native/win_opt.c")
+        .warnings(false)
+        .compile("reloaded_win_opt");
+    println!("cargo:rustc-link-lib=advapi32");
+    println!("cargo:rustc-link-lib=winhttp");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let ico_path = out_dir.join("launcher.ico");

@@ -12,11 +12,13 @@ mod online_sync;
 mod runner;
 mod saves;
 mod stats;
+mod trainer_card;
 mod type_chart;
 mod ui;
 mod ui_widgets;
 mod updater;
 mod win_icon;
+mod win_opt;
 mod win_tray;
 
 use config::LauncherConfig;

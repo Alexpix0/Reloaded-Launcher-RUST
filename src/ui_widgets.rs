@@ -533,6 +533,15 @@ pub fn animated_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: O
 }
 
 /// Botón principal de acción con degradado GPU, borde luminoso dorado y triángulo animado.
+fn contrast_on(bg: Color32) -> Color32 {
+    let luma = 0.299 * (bg.r() as f32) + 0.587 * (bg.g() as f32) + 0.114 * (bg.b() as f32);
+    if luma > 158.0 {
+        Color32::from_rgb(16, 20, 28)
+    } else {
+        Color32::WHITE
+    }
+}
+
 pub fn animated_play_button(
     ui: &mut egui::Ui,
     enabled: bool,
@@ -577,12 +586,15 @@ pub fn animated_play_button(
                 palette.text_muted,
             )
         } else {
+            let base = lerp_color(palette.accent_primary, palette.accent_secondary, 0.22);
+            let deep = lerp_color(base, Color32::from_rgb(10, 12, 18), 0.18);
+            let bright = lerp_color(base, Color32::WHITE, 0.12);
             (
-                Color32::from_rgb(190, 22, 58),
-                Color32::from_rgb(225, 32, 74),
-                palette.accent_primary,
-                Color32::from_rgb(255, 226, 90),
-                Color32::WHITE,
+                deep,
+                bright,
+                lerp_color(palette.accent_secondary, Color32::WHITE, 0.25),
+                palette.accent_secondary,
+                contrast_on(base),
             )
         };
 
@@ -648,20 +660,27 @@ pub fn action_pill_button(ui: &mut egui::Ui, text: &str, active: bool, palette: 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let (bg, border, fg) = if active {
+            let base = lerp_color(palette.accent_primary, palette.bg_control, 0.14);
+            let hover = lerp_color(palette.accent_primary, Color32::WHITE, 0.12);
+            let fill = lerp_color(base, hover, hover_t);
             (
-                lerp_color(Color32::from_rgb(37, 99, 235), Color32::from_rgb(59, 130, 246), hover_t),
-                palette.accent_secondary,
-                Color32::WHITE,
+                fill,
+                lerp_color(palette.accent_primary, palette.accent_secondary, 0.45),
+                contrast_on(fill),
             )
         } else {
             (
-                lerp_color(palette.bg_control, palette.bg_card, hover_t),
-                lerp_color(palette.border_subtle, palette.accent_secondary, hover_t),
+                lerp_color(
+                    palette.bg_control,
+                    lerp_color(palette.bg_card, palette.accent_secondary, 0.14),
+                    hover_t,
+                ),
+                lerp_color(palette.border_subtle, palette.accent_secondary, hover_t * 0.7),
                 lerp_color(palette.text_secondary, palette.text_primary, hover_t),
             )
         };
-        painter.rect_filled(rect, 6.0, bg);
-        painter.rect_stroke(rect, 6.0, Stroke::new(if active { 1.3 } else { 1.0_f32 }, border));
+        painter.rect_filled(rect, 7.0, bg);
+        painter.rect_stroke(rect, 7.0, Stroke::new(if active { 1.2 } else { 1.0_f32 }, border));
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -834,4 +853,155 @@ pub fn draw_shader_preview_split(
 
 pub fn section_kicker(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(RichText::new(text).size(10.5).color(color).strong());
+}
+
+/// Control segmentado tipo cápsula unificada con indicador animado suave.
+pub fn segmented_control(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    options: &[&str],
+    selected: usize,
+    palette: &ThemePalette,
+) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    let font = egui::FontId::proportional(11.5);
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|s| {
+            let tw = ui
+                .painter()
+                .layout_no_wrap((*s).to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            (tw + 20.0).max(52.0)
+        })
+        .collect();
+    let total_w: f32 = widths.iter().sum::<f32>() + 6.0;
+    let h = 30.0;
+    let (track, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+
+    let safe_sel = selected.min(options.len() - 1);
+    let mut target_x = track.left() + 3.0;
+    for (i, w) in widths.iter().enumerate() {
+        if i == safe_sel {
+            break;
+        }
+        target_x += *w;
+    }
+    let target_w = widths[safe_sel];
+    let anim_x = ui
+        .ctx()
+        .animate_value_with_time(egui::Id::new((id_salt, "seg_x")), target_x, 0.16);
+    let anim_w = ui
+        .ctx()
+        .animate_value_with_time(egui::Id::new((id_salt, "seg_w")), target_w, 0.16);
+
+    let pill_fill = lerp_color(palette.accent_primary, palette.accent_secondary, 0.25);
+    if ui.is_rect_visible(track) {
+        let p = ui.painter();
+        p.rect_filled(track, 8.0, palette.bg_control);
+        p.rect_stroke(track, 8.0, Stroke::new(1.0_f32, palette.border_subtle));
+
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(anim_x, track.top() + 3.0),
+            Vec2::new(anim_w, h - 6.0),
+        );
+        p.rect_filled(pill_rect, 6.0, pill_fill);
+    }
+
+    let mut clicked = None;
+    let mut cur_x = track.left() + 3.0;
+    let pill_fg = contrast_on(pill_fill);
+    for (i, (&opt, &w)) in options.iter().zip(widths.iter()).enumerate() {
+        let seg_rect =
+            Rect::from_min_size(Pos2::new(cur_x, track.top() + 3.0), Vec2::new(w, h - 6.0));
+        let resp = ui.interact(seg_rect, ui.make_persistent_id((id_salt, i)), Sense::click());
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+        if ui.is_rect_visible(seg_rect) {
+            let hover_t = ui.ctx().animate_bool(resp.id, resp.hovered());
+            let fg = if i == safe_sel {
+                pill_fg
+            } else {
+                lerp_color(palette.text_muted, palette.text_primary, hover_t)
+            };
+            ui.painter().text(
+                seg_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                opt,
+                font.clone(),
+                fg,
+            );
+        }
+        cur_x += w;
+    }
+
+    clicked
+}
+
+/// Etiqueta compacta translúcida para metadatos (Ubicación, Pokédex, Nivel, Shiny).
+pub fn badge_chip(ui: &mut egui::Ui, text: &str, accent: Color32, palette: &ThemePalette) {
+    let font = egui::FontId::proportional(10.5);
+    let tw = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(tw + 14.0, 20.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = lerp_color(palette.bg_card, accent, 0.16);
+        let brd = lerp_color(palette.border_subtle, accent, 0.45);
+        let fg = lerp_color(accent, Color32::WHITE, 0.28);
+        p.rect_filled(rect, 10.0, bg);
+        p.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, brd));
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+    }
+}
+
+/// Indicador compacto al extremo derecho de un ítem del sidebar.
+pub fn draw_nav_badge(
+    ui: &egui::Ui,
+    item_rect: Rect,
+    text: Option<&str>,
+    color: Color32,
+    palette: &ThemePalette,
+) {
+    if !ui.is_rect_visible(item_rect) {
+        return;
+    }
+    let p = ui.painter();
+    if let Some(txt) = text {
+        let font = egui::FontId::proportional(9.5);
+        let tw = p.layout_no_wrap(txt.to_string(), font.clone(), color).size().x;
+        let badge_w = (tw + 10.0).max(18.0);
+        let r = Rect::from_center_size(
+            Pos2::new(item_rect.right() - badge_w * 0.5 - 8.0, item_rect.center().y),
+            Vec2::new(badge_w, 16.0),
+        );
+        p.rect_filled(r, 8.0, lerp_color(palette.bg_control, color, 0.24));
+        p.rect_stroke(
+            r,
+            8.0,
+            Stroke::new(1.0_f32, lerp_color(palette.border_subtle, color, 0.55)),
+        );
+        p.text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            txt,
+            font,
+            lerp_color(color, Color32::WHITE, 0.25),
+        );
+    } else {
+        let c = Pos2::new(item_rect.right() - 13.0, item_rect.center().y);
+        p.circle_filled(
+            c,
+            5.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 45),
+        );
+        p.circle_filled(c, 3.0, color);
+    }
 }

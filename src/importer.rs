@@ -1,6 +1,6 @@
 use crate::cache::AssetCache;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -233,5 +233,157 @@ impl GameImporter {
         }
 
         (false, None)
+    }
+
+    /// Empaqueta un kit portátil `.zip` para el Jugador 2 (LAN / Hotspot sin internet):
+    /// incluye el launcher, motores `bin/`, `reloaded-online.json` preconfigurado,
+    /// `online.paquete`, `mundo.txt` y guía rápida `LEEME_LAN.txt`.
+    pub fn export_portable_lan_bundle(
+        dest_zip: &Path,
+        config: &crate::config::LauncherConfig,
+        bin_dir: &Path,
+        host_ip_port: &str,
+    ) -> Result<usize, String> {
+        let file = File::create(dest_zip).map_err(|e| format!("No se pudo crear ZIP portátil: {}", e))?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut count = 0usize;
+
+        fn push_bytes(
+            zip: &mut zip::ZipWriter<File>,
+            count: &mut usize,
+            opts: zip::write::SimpleFileOptions,
+            name: &str,
+            bytes: &[u8],
+        ) -> Result<(), String> {
+            zip.start_file(name, opts)
+                .map_err(|e| format!("ZIP start_file {}: {}", name, e))?;
+            zip.write_all(bytes)
+                .map_err(|e| format!("ZIP write {}: {}", name, e))?;
+            *count += 1;
+            Ok(())
+        }
+
+        fn push_file(
+            zip: &mut zip::ZipWriter<File>,
+            count: &mut usize,
+            opts: zip::write::SimpleFileOptions,
+            name: &str,
+            path: &Path,
+        ) -> Result<(), String> {
+            let mut f = File::open(path).map_err(|e| format!("Abriendo {}: {}", path.display(), e))?;
+            zip.start_file(name, opts)
+                .map_err(|e| format!("ZIP start_file {}: {}", name, e))?;
+            io::copy(&mut f, zip).map_err(|e| format!("ZIP copy {}: {}", name, e))?;
+            *count += 1;
+            Ok(())
+        }
+
+        if let Ok(exe) = std::env::current_exe() {
+            if exe.is_file() {
+                let _ = push_file(&mut zip, &mut count, opts, "Reloaded-Launcher.exe", &exe);
+            }
+        }
+
+        if bin_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(bin_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                            let lower = name.to_ascii_lowercase();
+                            if lower.ends_with(".exe") || lower.ends_with(".dll") {
+                                push_file(&mut zip, &mut count, opts, &format!("bin/{}", name), &p)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let online_cfg = serde_json::json!({
+            "enabled": true,
+            "server": host_ip_port,
+            "name": "Jugador2",
+            "room": config.online.room,
+            "password": "",
+            "user_id": "",
+            "session_token": ""
+        });
+        let json_bytes = serde_json::to_vec_pretty(&online_cfg).unwrap_or_default();
+        push_bytes(&mut zip, &mut count, opts, "game/reloaded-online.json", &json_bytes)?;
+
+        let game_dir = if config.game_path.is_file() {
+            config.game_path.parent().unwrap_or_else(|| Path::new("."))
+        } else {
+            config.game_path.as_path()
+        };
+        for (zip_rel, rel_src) in [
+            ("game/online.paquete", "online.paquete"),
+            ("game/data/text/mundo.txt", "data/text/mundo.txt"),
+            ("game/musica.sf2", "musica.sf2"),
+        ] {
+            let p = game_dir.join(rel_src);
+            if p.is_file() {
+                push_file(&mut zip, &mut count, opts, zip_rel, &p)?;
+            }
+        }
+
+        let readme = format!(
+            "KIT PORTATIL LAN - RELOADED LAUNCHER\r\n\
+             ====================================\r\n\
+             Host preconfigurado: {host_ip_port}\r\n\
+             Sala LAN: {room}\r\n\r\n\
+             Instrucciones para Jugador 2:\r\n\
+             1. Copia el contenido de 'game/' dentro de la carpeta del juego de este PC (y 'bin/' junto a Reloaded-Launcher.exe).\r\n\
+             2. Abre Reloaded-Launcher.exe -> pestana Online & LAN -> verifica 'Cliente LAN'.\r\n\
+             3. Pulsa INICIAR POKEMON RELOADED.\r\n",
+            host_ip_port = host_ip_port,
+            room = config.online.room
+        );
+        push_bytes(&mut zip, &mut count, opts, "LEEME_LAN.txt", readme.as_bytes())?;
+
+        zip.finish().map_err(|e| format!("Error finalizando ZIP portátil: {}", e))?;
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_portable_lan_bundle_creates_valid_zip() {
+        let base = std::env::temp_dir().join("reloaded_portable_lan_test");
+        let _ = fs::remove_dir_all(&base);
+        let game_dir = base.join("game");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(game_dir.join("data/text")).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(game_dir.join("online.paquete"), b"PKT").unwrap();
+        fs::write(game_dir.join("data/text/mundo.txt"), b"mundo=1").unwrap();
+        fs::write(bin_dir.join("gm8emulator-online.exe"), b"MZ").unwrap();
+
+        let mut cfg = crate::config::LauncherConfig::default();
+        cfg.game_path = game_dir.clone();
+        cfg.online.room = "SalaCoop".to_string();
+
+        let zip_path = base.join("kit.zip");
+        let packed = GameImporter::export_portable_lan_bundle(&zip_path, &cfg, &bin_dir, "192.168.1.44:7777").unwrap();
+        assert!(packed >= 4);
+
+        let f = File::open(&zip_path).unwrap();
+        let mut ar = ZipArchive::new(f).unwrap();
+        let mut names = Vec::new();
+        for i in 0..ar.len() {
+            names.push(ar.by_index(i).unwrap().name().to_string());
+        }
+        assert!(names.iter().any(|n| n == "game/reloaded-online.json"));
+        assert!(names.iter().any(|n| n == "game/online.paquete"));
+        assert!(names.iter().any(|n| n == "bin/gm8emulator-online.exe"));
+        assert!(names.iter().any(|n| n == "LEEME_LAN.txt"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

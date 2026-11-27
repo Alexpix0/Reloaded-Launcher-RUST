@@ -9,13 +9,16 @@ use crate::online_sync::{self, OnlinePackSyncState, PublicWorldState};
 use crate::runner::{EngineSupervisor, RunnerEvent, RunnerStatus};
 use crate::saves::{BackupFileInfo, SaveFileInfo, SaveManager};
 use crate::stats::{append_audit_log, format_duration, LauncherStats};
+use crate::trainer_card::{resolve_pokemon_sprite, SpriteAnimatorCache, TrainerSnapshot};
 use crate::type_chart::{dual_effectiveness, TYPES};
 use crate::ui_widgets::{
-    action_pill_button, animated_play_button, animated_progress_bar, animated_toggle,
-    draw_poke_emblem, draw_shader_preview_split, section_kicker, sidebar_nav_item, status_dot,
-    window_control_button, SidebarIcon, ThemePalette, WindowControlKind,
+    action_pill_button, animated_play_button, animated_progress_bar, animated_toggle, badge_chip,
+    draw_nav_badge, draw_poke_emblem, draw_shader_preview_split, section_kicker,
+    segmented_control, sidebar_nav_item, status_dot, window_control_button, SidebarIcon,
+    ThemePalette, WindowControlKind,
 };
 use crate::updater::{self, UpdateState};
+use crate::win_opt::{self, HardwareInfo};
 use crate::win_tray::imp::SystemTray;
 use crate::win_tray::TrayAction;
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, RichText, Stroke, Vec2};
@@ -134,6 +137,12 @@ pub struct LauncherApp {
     discovered_rooms: Vec<DiscoveredLanRoom>,
     public_world_state: Arc<Mutex<PublicWorldState>>,
     online_pack_state: Arc<Mutex<OnlinePackSyncState>>,
+    hw_info: HardwareInfo,
+    sprite_cache: SpriteAnimatorCache,
+    selected_card_slot: Option<u16>,
+    tab_fade_until: f64,
+    bin_integrity: (usize, usize),
+    recorded_bin_pack: bool,
 }
 
 impl LauncherApp {
@@ -164,6 +173,12 @@ impl LauncherApp {
         let tray = SystemTray::start(cc.egui_ctx.clone());
         let (cached_game_ok, cached_game_exe) = GameImporter::check_game_folder(&config.game_path);
         let cached_runner_found = EngineSupervisor::select_runner_for_config(&config).is_some();
+        let hw_info = win_opt::probe_hardware();
+        let bin_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("bin")))
+            .unwrap_or_else(|| PathBuf::from("bin"));
+        let bin_integrity = cache.verify_bin_hashes_offline(&bin_dir);
 
         Self {
             config,
@@ -207,6 +222,12 @@ impl LauncherApp {
             discovered_rooms: Vec::new(),
             public_world_state: Arc::new(Mutex::new(PublicWorldState::Idle)),
             online_pack_state: Arc::new(Mutex::new(OnlinePackSyncState::Idle)),
+            hw_info,
+            sprite_cache: SpriteAnimatorCache::default(),
+            selected_card_slot: None,
+            tab_fade_until: 0.0,
+            bin_integrity,
+            recorded_bin_pack: false,
         }
     }
 
@@ -241,8 +262,15 @@ impl LauncherApp {
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
         visuals.widgets.active.rounding = egui::Rounding::same(6.0);
 
-        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+        visuals.selection.bg_fill = p.accent_primary;
         ctx.set_visuals(visuals);
+    }
+
+    fn local_bin_dir() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("bin")))
+            .unwrap_or_else(|| PathBuf::from("bin"))
     }
 
     fn notify(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -254,15 +282,19 @@ impl LauncherApp {
     }
 
     fn switch_tab(&mut self, tab: Tab) {
-        self.current_tab = tab;
-        self.config.last_tab = tab.as_u8();
-        let _ = self.config.save();
+        if self.current_tab != tab {
+            self.current_tab = tab;
+            self.config.last_tab = tab.as_u8();
+            let _ = self.config.save();
+            self.tab_fade_until = 0.001; // marcador para iniciar fade en el próximo frame
+        }
     }
 
     fn refresh_all(&mut self) {
         self.saves = SaveManager::scan_saves(&self.config.game_path);
         self.backups = SaveManager::scan_backups(&self.config.backups_dir);
         self.custom_mods = ModsManager::scan_custom_mods(&self.config.game_path);
+        self.sprite_cache.clear();
         let (ok, exe) = GameImporter::check_game_folder(&self.config.game_path);
         self.cached_game_ok = ok;
         self.cached_game_exe = exe;
@@ -798,11 +830,22 @@ impl eframe::App for LauncherApp {
                     self.switch_tab(Tab::Play);
                 }
                 ui.add_space(4.0);
-                if sidebar_nav_item(ui, self.current_tab == Tab::Saves, SidebarIcon::Saves, "Partidas", "Copias y .TEAM", &palette).clicked() {
+                let saves_resp = sidebar_nav_item(ui, self.current_tab == Tab::Saves, SidebarIcon::Saves, "Partidas", "Copias y .TEAM", &palette);
+                if !self.saves.is_empty() {
+                    let count_str = self.saves.len().to_string();
+                    draw_nav_badge(ui, saves_resp.rect, Some(&count_str), palette.accent_secondary, &palette);
+                }
+                if saves_resp.clicked() {
                     self.switch_tab(Tab::Saves);
                 }
                 ui.add_space(4.0);
-                if sidebar_nav_item(ui, self.current_tab == Tab::Online, SidebarIcon::Online, "Online & LAN", "Wi-Fi, Hotspot y Zibelan", &palette).clicked() {
+                let online_resp = sidebar_nav_item(ui, self.current_tab == Tab::Online, SidebarIcon::Online, "Online & LAN", "Wi-Fi, Hotspot y Zibelan", &palette);
+                if self.lan_server.is_some() {
+                    draw_nav_badge(ui, online_resp.rect, Some("LAN"), palette.accent_green, &palette);
+                } else if self.config.online.enabled {
+                    draw_nav_badge(ui, online_resp.rect, None, palette.accent_primary, &palette);
+                }
+                if online_resp.clicked() {
                     if self.local_ips.is_empty() {
                         self.local_ips = lan_server::detect_local_ipv4s();
                     }
@@ -887,6 +930,10 @@ impl eframe::App for LauncherApp {
                     .inner_margin(egui::Margin::symmetric(20.0, 14.0)),
             )
             .show(ctx, |ui| {
+                let now_t = ctx.input(|i| i.time);
+                if (self.tab_fade_until - 0.001).abs() < 0.0005 {
+                    self.tab_fade_until = now_t + 0.14;
+                }
                 egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                     match self.current_tab {
                         Tab::Play => self.render_play_tab(ui, runner_found, &palette),
@@ -898,6 +945,17 @@ impl eframe::App for LauncherApp {
                         Tab::Settings => self.render_settings_tab(ui, ctx, &palette),
                     }
                 });
+                if now_t < self.tab_fade_until {
+                    let remain = ((self.tab_fade_until - now_t) / 0.14).clamp(0.0, 1.0) as f32;
+                    let fade_col = Color32::from_rgba_unmultiplied(
+                        palette.bg_window.r(),
+                        palette.bg_window.g(),
+                        palette.bg_window.b(),
+                        (remain * 115.0) as u8,
+                    );
+                    ui.painter().rect_filled(ui.max_rect(), 0.0, fade_col);
+                    ctx.request_repaint();
+                }
             });
 
         // 10. Toast flotante auto-ocultable en esquina inferior derecha
@@ -1068,18 +1126,41 @@ impl LauncherApp {
             ui.add_space(10.0);
         }
 
-        let active_save = self.saves.iter().max_by_key(|s| s.last_modified).cloned();
+        let mut sorted_saves = self.saves.clone();
+        sorted_saves.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+        let active_save = self
+            .selected_card_slot
+            .and_then(|slot| sorted_saves.iter().find(|s| s.slot == slot).cloned())
+            .or_else(|| sorted_saves.first().cloned());
+
         let wide_play = ui.available_width() >= 640.0;
         let col_count = if wide_play { 2 } else { 1 };
         ui.columns(col_count, |cols| {
-            // Columna Izquierda: Ficha de Entrenador y Tiempo
+            // Columna Izquierda: Ficha Viva de Entrenador (.gif + 6 Pokémon + última ranura)
             Self::card_frame(p).show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
                 if wide_play {
-                    ui.set_min_height(198.0);
+                    ui.set_min_height(216.0);
                 }
 
-                section_kicker(ui, "FICHA DE ENTRENADOR", p.accent_secondary);
+                ui.horizontal(|ui| {
+                    section_kicker(ui, "FICHA DE ENTRENADOR", p.accent_secondary);
+                    if sorted_saves.len() > 1 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let cur_slot = active_save.as_ref().map(|s| s.slot).unwrap_or(1);
+                            let idx = sorted_saves.iter().position(|s| s.slot == cur_slot).unwrap_or(0);
+                            if ui.small_button("▶").on_hover_text("Siguiente ranura").clicked() {
+                                let next = (idx + 1) % sorted_saves.len();
+                                self.selected_card_slot = Some(sorted_saves[next].slot);
+                            }
+                            if ui.small_button("◀").on_hover_text("Ranura anterior").clicked() {
+                                let prev = if idx == 0 { sorted_saves.len() - 1 } else { idx - 1 };
+                                self.selected_card_slot = Some(sorted_saves[prev].slot);
+                            }
+                            ui.label(RichText::new(format!("Ranura #{}", cur_slot)).size(10.5).color(p.text_muted));
+                        });
+                    }
+                });
                 ui.add_space(6.0);
 
                 if let Some(save) = active_save {
@@ -1089,29 +1170,137 @@ impl LauncherApp {
                         .get(&save.slot)
                         .map(|h| h != &save.digest_hex)
                         .unwrap_or(true);
+                    let snap = TrainerSnapshot::load_for_slot(&self.config.game_path, save.slot);
+                    let now_t = ui.ctx().input(|i| i.time);
 
                     ui.horizontal(|ui| {
-                        status_dot(ui, p.accent_secondary);
-                        ui.label(RichText::new(format!("Ranura #{}", save.slot)).size(15.0).color(p.text_primary).strong());
-                        ui.label(RichText::new(format!("({} KB)", (save.file_size + 1023) / 1024)).size(11.5).color(p.text_secondary));
-                        if unsaved_changes {
-                            ui.label(RichText::new("• Sin copia nueva").size(10.5).color(p.accent_primary));
+                        // Avatar del entrenador (.gif o .png)
+                        let avatar_size = Vec2::new(54.0, 54.0);
+                        let (av_rect, _) = ui.allocate_exact_size(avatar_size, egui::Sense::hover());
+                        if ui.is_rect_visible(av_rect) {
+                            ui.painter().rect_filled(av_rect, 8.0, p.bg_control);
+                            ui.painter().rect_stroke(av_rect, 8.0, Stroke::new(1.0_f32, p.border_subtle));
                         }
+                        if let Some(ref sp_path) = snap.trainer_sprite_path {
+                            if let Some((tex_id, sz)) = self.sprite_cache.get_texture(ui.ctx(), sp_path, now_t) {
+                                let inner = av_rect.shrink(4.0);
+                                let aspect = (sz[0] as f32).max(1.0) / (sz[1] as f32).max(1.0);
+                                let draw_sz = if aspect >= 1.0 {
+                                    Vec2::new(inner.width(), (inner.width() / aspect).min(inner.height()))
+                                } else {
+                                    Vec2::new((inner.height() * aspect).min(inner.width()), inner.height())
+                                };
+                                let img_rect = Rect::from_center_size(inner.center(), draw_sz);
+                                ui.painter().image(
+                                    tex_id,
+                                    img_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                        } else {
+                            ui.painter().text(
+                                av_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("#{}", save.slot),
+                                egui::FontId::proportional(14.0),
+                                p.accent_secondary,
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, p.accent_secondary);
+                                ui.label(RichText::new(&snap.trainer_name).size(15.0).color(p.text_primary).strong());
+                                badge_chip(ui, &format!("Ranura #{}", save.slot), p.accent_secondary, p);
+                                if unsaved_changes {
+                                    badge_chip(ui, "Sin copia", p.accent_primary, p);
+                                }
+                            });
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if !snap.location.trim().is_empty() {
+                                    badge_chip(ui, &snap.location, p.accent_green, p);
+                                }
+                                if let Some(caught) = snap.pokedex_caught {
+                                    let seen_txt = snap
+                                        .pokedex_seen
+                                        .map(|s| format!("Pokédex {}/{}", caught, s))
+                                        .unwrap_or_else(|| format!("Pokédex {}", caught));
+                                    badge_chip(ui, &seen_txt, p.accent_primary, p);
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Guardado: {}  •  {} KB",
+                                    Self::format_relative_time(save.last_modified),
+                                    (save.file_size + 1023) / 1024
+                                ))
+                                .size(11.0)
+                                .color(p.text_muted),
+                            );
+                        });
                     });
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new(format!("Guardado: {}", Self::format_relative_time(save.last_modified)))
-                            .size(11.5)
-                            .color(p.text_secondary),
-                    );
-                    if let Some(note) = self.stats.slot_notes.get(&save.slot) {
-                        if !note.trim().is_empty() {
-                            ui.label(RichText::new(format!("Nota: {}", note.trim())).size(11.0).color(p.accent_primary));
-                        }
-                    }
-                    let preview_hash = if save.digest_hex.len() >= 12 { &save.digest_hex[..12] } else { &save.digest_hex };
-                    ui.label(RichText::new(format!("SHA-256: {}...", preview_hash)).size(10.5).monospace().color(p.text_muted));
+
+                    // Fila con los 6 Pokémon del equipo (.gif)
                     ui.add_space(8.0);
+                    let data_dir = if self.config.game_path.is_file() {
+                        self.config.game_path.parent().unwrap_or(self.config.game_path.as_path()).join("data")
+                    } else {
+                        self.config.game_path.join("data")
+                    };
+                    if !snap.party.is_empty() {
+                        ui.horizontal(|ui| {
+                            for mon in snap.party.iter().take(6) {
+                                let slot_sz = Vec2::new(40.0, 44.0);
+                                let (r, resp) = ui.allocate_exact_size(slot_sz, egui::Sense::hover());
+                                if ui.is_rect_visible(r) {
+                                    let brd_col = if mon.shiny { p.accent_primary } else { p.border_subtle };
+                                    ui.painter().rect_filled(r, 7.0, p.bg_control);
+                                    ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0_f32, brd_col));
+                                }
+                                if let Some(pk_path) = resolve_pokemon_sprite(&data_dir, mon.species, mon.shiny) {
+                                    if let Some((tid, _)) = self.sprite_cache.get_texture(ui.ctx(), &pk_path, now_t) {
+                                        let img_r = Rect::from_center_size(
+                                            Pos2::new(r.center().x, r.top() + 17.0),
+                                            Vec2::new(28.0, 28.0),
+                                        );
+                                        ui.painter().image(
+                                            tid,
+                                            img_r,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                }
+                                if mon.level > 0 {
+                                    ui.painter().text(
+                                        Pos2::new(r.center().x, r.bottom() - 6.5),
+                                        egui::Align2::CENTER_CENTER,
+                                        format!("Nv.{}", mon.level),
+                                        egui::FontId::proportional(8.8),
+                                        if mon.shiny { p.accent_primary } else { p.text_muted },
+                                    );
+                                }
+                                resp.on_hover_text(format!(
+                                    "Especie #{}{}  •  Nivel {}",
+                                    mon.species,
+                                    if mon.shiny { " ★ Shiny" } else { "" },
+                                    mon.level.max(1)
+                                ));
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("Inicia partida para mostrar los 6 Pokémon de tu equipo aquí.")
+                                .size(10.5)
+                                .color(p.text_muted),
+                        );
+                    }
+
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if action_pill_button(ui, "Respaldar", false, p).clicked() {
                             match SaveManager::create_automatic_backup(&save.path, &self.config.backups_dir) {
@@ -1128,7 +1317,7 @@ impl LauncherApp {
                             self.switch_tab(Tab::Saves);
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                 } else {
                     ui.horizontal(|ui| {
                         status_dot(ui, p.accent_primary);
@@ -1136,7 +1325,7 @@ impl LauncherApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Sin archivos .sav aún. Al guardar dentro del juego se activará la protección atómica SHA-256.")
+                        RichText::new("Sin archivos .sav aún. Al guardar dentro del juego se activará la protección atómica.")
                             .size(12.0)
                             .color(p.text_secondary),
                     );
@@ -1165,7 +1354,7 @@ impl LauncherApp {
                 ui.label(RichText::new(net_summary).size(11.0).color(if self.lan_server.is_some() { p.accent_green } else { p.text_muted }));
             });
 
-            // Columna Derecha: Pacing y Perfiles Rápidos
+            // Columna Derecha: Pacing y Perfiles Rápidos con controles segmentados
             let right_idx = if wide_play { 1 } else { 0 };
             if !wide_play {
                 cols[0].add_space(10.0);
@@ -1173,55 +1362,77 @@ impl LauncherApp {
             Self::card_frame(p).show(&mut cols[right_idx], |ui| {
                 ui.set_width(ui.available_width());
                 if wide_play {
-                    ui.set_min_height(198.0);
+                    ui.set_min_height(216.0);
                 }
 
                 section_kicker(ui, "RENDIMIENTO OPEN GMK", p.accent_primary);
-                ui.add_space(6.0);
-
-                let row1 = [(FpsMode::Native30, "30 FPS"), (FpsMode::Fps60, "60 FPS (Rec.)"), (FpsMode::Fps120, "120 FPS")];
-                ui.horizontal(|ui| {
-                    for (mode, label) in row1 {
-                        if action_pill_button(ui, label, self.config.fps_mode == mode, p).clicked() {
-                            self.config.fps_mode = mode;
-                            let _ = self.config.save();
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                let row2 = [(FpsMode::AutoVsync, "Auto VSync"), (FpsMode::Uncapped, "Sin Límite")];
-                ui.horizontal(|ui| {
-                    for (mode, label) in row2 {
-                        if action_pill_button(ui, label, self.config.fps_mode == mode, p).clicked() {
-                            self.config.fps_mode = mode;
-                            let _ = self.config.save();
-                        }
-                    }
-                });
-
                 ui.add_space(8.0);
+
+                let fps_idx = match self.config.fps_mode {
+                    FpsMode::Native30 => 0,
+                    FpsMode::Fps60 => 1,
+                    FpsMode::Fps120 => 2,
+                    FpsMode::AutoVsync => 3,
+                    FpsMode::Uncapped => 4,
+                };
+                if let Some(pick) = segmented_control(
+                    ui,
+                    "play_fps_seg",
+                    &["30 FPS", "60 FPS", "120 FPS", "VSync", "Libre"],
+                    fps_idx,
+                    p,
+                ) {
+                    self.config.fps_mode = match pick {
+                        0 => FpsMode::Native30,
+                        1 => FpsMode::Fps60,
+                        2 => FpsMode::Fps120,
+                        3 => FpsMode::AutoVsync,
+                        _ => FpsMode::Uncapped,
+                    };
+                    let _ = self.config.save();
+                }
+
+                ui.add_space(10.0);
                 if animated_toggle(ui, &mut self.config.show_fps, "Mostrar contador FPS (-F)", None, p) {
                     let _ = self.config.save();
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Perfil:").size(11.0).color(p.text_muted));
-                    if action_pill_button(ui, "Fluido", false, p).clicked() {
-                        self.config.fps_mode = FpsMode::Fps120;
-                        self.config.crt_enabled = false;
-                        self.config.gb_enabled = false;
-                        let _ = self.config.save();
-                        let _ = ModsManager::sync_with_config(&self.config);
-                        self.notify("Perfil Fluido 120 FPS aplicado.", false);
-                    }
-                    if action_pill_button(ui, "Retro CRT", false, p).clicked() {
-                        self.config.fps_mode = FpsMode::Fps60;
-                        self.config.crt_enabled = true;
-                        self.config.gb_enabled = false;
-                        let _ = self.config.save();
-                        let _ = ModsManager::sync_with_config(&self.config);
-                        self.notify("Perfil Retro CRT aplicado.", false);
+                    ui.label(RichText::new("Perfil:").size(11.5).color(p.text_muted));
+                    let prof_idx = if !self.config.crt_enabled && !self.config.gb_enabled && self.config.fps_mode == FpsMode::Fps120 {
+                        0
+                    } else if self.config.crt_enabled && !self.config.gb_enabled {
+                        1
+                    } else {
+                        2
+                    };
+                    if let Some(pick) = segmented_control(
+                        ui,
+                        "play_profile_seg",
+                        &["Fluido", "Retro CRT", "Custom"],
+                        prof_idx,
+                        p,
+                    ) {
+                        match pick {
+                            0 => {
+                                self.config.fps_mode = FpsMode::Fps120;
+                                self.config.crt_enabled = false;
+                                self.config.gb_enabled = false;
+                                let _ = self.config.save();
+                                let _ = ModsManager::sync_with_config(&self.config);
+                                self.notify("Perfil Fluido 120 FPS aplicado.", false);
+                            }
+                            1 => {
+                                self.config.fps_mode = FpsMode::Fps60;
+                                self.config.crt_enabled = true;
+                                self.config.gb_enabled = false;
+                                let _ = self.config.save();
+                                let _ = ModsManager::sync_with_config(&self.config);
+                                self.notify("Perfil Retro CRT aplicado.", false);
+                            }
+                            _ => {}
+                        }
                     }
                 });
 
@@ -1307,12 +1518,15 @@ impl LauncherApp {
             ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {
-                if action_pill_button(ui, "Ranuras activas", self.saves_subtab == SavesSubTab::ActiveSlots, p).clicked() {
-                    self.saves_subtab = SavesSubTab::ActiveSlots;
-                }
-                if action_pill_button(ui, &format!("Historial /backups ({})", self.backups.len()), self.saves_subtab == SavesSubTab::BackupsHistory, p).clicked() {
-                    self.backups = SaveManager::scan_backups(&self.config.backups_dir);
-                    self.saves_subtab = SavesSubTab::BackupsHistory;
+                let bk_label = format!("Historial /backups ({})", self.backups.len());
+                let cur_sub = if self.saves_subtab == SavesSubTab::ActiveSlots { 0 } else { 1 };
+                if let Some(pick) = segmented_control(ui, "saves_subtab_seg", &["Ranuras activas", &bk_label], cur_sub, p) {
+                    if pick == 1 {
+                        self.backups = SaveManager::scan_backups(&self.config.backups_dir);
+                        self.saves_subtab = SavesSubTab::BackupsHistory;
+                    } else {
+                        self.saves_subtab = SavesSubTab::ActiveSlots;
+                    }
                 }
                 if action_pill_button(ui, "Respaldar todo", false, p).clicked() {
                     let res = SaveManager::backup_all_active_saves(&self.config.game_path, &self.config.backups_dir);
@@ -1709,20 +1923,32 @@ impl LauncherApp {
                 }
             });
 
+            let mut sync_finished = false;
             if let Ok(st) = self.online_pack_state.lock() {
                 match &*st {
                     OnlinePackSyncState::Idle => {}
                     OnlinePackSyncState::Syncing(m) => {
+                        self.recorded_bin_pack = false;
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
                         ui.label(RichText::new(m).size(11.5).color(p.accent_secondary));
                     }
                     OnlinePackSyncState::Done(m) => {
+                        sync_finished = true;
                         ui.label(RichText::new(m).size(11.5).color(p.accent_green).strong());
                     }
                     OnlinePackSyncState::Error(e) => {
                         ui.label(RichText::new(e).size(11.5).color(p.accent_red));
                     }
                 }
+            }
+            if sync_finished && !self.recorded_bin_pack {
+                let bdir = Self::local_bin_dir();
+                let n = self.cache.record_bin_hashes(&bdir);
+                if n > 0 {
+                    let _ = self.cache.save();
+                }
+                self.bin_integrity = self.cache.verify_bin_hashes_offline(&bdir);
+                self.recorded_bin_pack = true;
             }
         });
     }
@@ -1873,14 +2099,14 @@ impl LauncherApp {
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &ThemePalette) {
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                if action_pill_button(ui, "General y Motor", self.settings_subtab == SettingsSubTab::EngineAndTheme, p).clicked() {
-                    self.settings_subtab = SettingsSubTab::EngineAndTheme;
-                }
-                if action_pill_button(ui, "Actualizaciones", self.settings_subtab == SettingsSubTab::Updates, p).clicked() {
-                    self.settings_subtab = SettingsSubTab::Updates;
-                }
-            });
+            let cur_sub = if self.settings_subtab == SettingsSubTab::EngineAndTheme { 0 } else { 1 };
+            if let Some(pick) = segmented_control(ui, "settings_subtab_seg", &["General y Motor", "Actualizaciones"], cur_sub, p) {
+                self.settings_subtab = if pick == 0 {
+                    SettingsSubTab::EngineAndTheme
+                } else {
+                    SettingsSubTab::Updates
+                };
+            }
         });
         ui.add_space(10.0);
 
@@ -1894,17 +2120,56 @@ impl LauncherApp {
         Self::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             section_kicker(ui, "APARIENCIA Y TEMA", p.accent_primary);
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
+            let labels: Vec<&str> = ThemePreset::ALL.iter().map(|t| t.label()).collect();
+            let cur_idx = ThemePreset::ALL
+                .iter()
+                .position(|&t| t == self.config.theme)
+                .unwrap_or(0);
+            if let Some(pick) = segmented_control(ui, "theme_preset_seg", &labels, cur_idx, p) {
+                let preset = ThemePreset::ALL[pick];
+                self.config.theme = preset;
+                let new_pal = ThemePalette::from_preset(preset);
+                Self::apply_theme(ctx, &new_pal);
+                let _ = self.config.save();
+            }
+        });
+
+        ui.add_space(10.0);
+
+        Self::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_kicker(ui, "DIAGNÓSTICO DE HARDWARE NATIVO (WIN32 / DXGI)", p.accent_green);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                for preset in ThemePreset::ALL {
-                    if action_pill_button(ui, preset.label(), self.config.theme == preset, p).clicked() {
-                        self.config.theme = preset;
-                        let new_pal = ThemePalette::from_preset(preset);
-                        Self::apply_theme(ctx, &new_pal);
-                        let _ = self.config.save();
-                    }
+                badge_chip(ui, &format!("{} hilos CPU", self.hw_info.cpu_threads), p.accent_secondary, p);
+                let avail_gb = (self.hw_info.avail_ram_mb as f32) / 1024.0;
+                let total_gb = (self.hw_info.total_ram_mb as f32) / 1024.0;
+                badge_chip(ui, &format!("RAM libre {:.1} / {:.1} GB", avail_gb, total_gb), p.accent_green, p);
+                if self.hw_info.vram_mb > 0 {
+                    badge_chip(ui, &format!("VRAM {} MB", self.hw_info.vram_mb), p.accent_primary, p);
                 }
+                if self.hw_info.is_dedicated_gpu {
+                    badge_chip(ui, "GPU Dedicada OK", p.accent_green, p);
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("GPU detectada: {}", self.hw_info.gpu_name))
+                        .size(12.0)
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_pill_button(ui, "Auto-configurar según mi PC", true, p).clicked() {
+                        let (fps, backend, reason) = self.hw_info.recommend_profile();
+                        self.config.fps_mode = fps;
+                        self.config.renderer_backend = backend;
+                        let _ = self.config.save();
+                        self.notify(reason, false);
+                    }
+                });
             });
         });
 
@@ -1964,22 +2229,27 @@ impl LauncherApp {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Prioridad en Windows:").size(12.0).color(p.text_secondary));
-                if action_pill_button(ui, "Normal", self.config.process_priority == ProcessPriority::Normal, p).clicked() {
-                    self.config.process_priority = ProcessPriority::Normal;
-                }
-                if action_pill_button(ui, "Alta (Above Normal)", self.config.process_priority == ProcessPriority::AboveNormal, p).clicked() {
-                    self.config.process_priority = ProcessPriority::AboveNormal;
+                let prio_idx = if self.config.process_priority == ProcessPriority::AboveNormal { 1 } else { 0 };
+                if let Some(pick) = segmented_control(ui, "win_prio_seg", &["Normal", "Alta (Above Normal)"], prio_idx, p) {
+                    self.config.process_priority = if pick == 1 {
+                        ProcessPriority::AboveNormal
+                    } else {
+                        ProcessPriority::Normal
+                    };
                 }
             });
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Motor Gráfico:").size(12.0).color(p.text_secondary));
-                for backend in RendererBackend::ALL {
-                    if action_pill_button(ui, backend.label(), self.config.renderer_backend == backend, p).clicked() {
-                        self.config.renderer_backend = backend;
-                        let _ = self.config.save();
-                    }
+                let backends: Vec<&str> = RendererBackend::ALL.iter().map(|b| b.label()).collect();
+                let b_idx = RendererBackend::ALL
+                    .iter()
+                    .position(|&b| b == self.config.renderer_backend)
+                    .unwrap_or(0);
+                if let Some(pick) = segmented_control(ui, "gfx_backend_seg", &backends, b_idx, p) {
+                    self.config.renderer_backend = RendererBackend::ALL[pick];
+                    let _ = self.config.save();
                 }
             });
 
@@ -2343,40 +2613,55 @@ impl LauncherApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Perfil rápido:").size(12.0).color(p.text_secondary));
-                let is_offline = !self.config.online.enabled;
-                let is_host = self.config.online.enabled && !is_zibelan && self.lan_server.is_some();
-                let is_client = self.config.online.enabled && !is_zibelan && self.lan_server.is_none();
-                let is_pub = self.config.online.enabled && is_zibelan;
+                let cur_mode = if !self.config.online.enabled {
+                    0
+                } else if !is_zibelan && self.lan_server.is_some() {
+                    1
+                } else if !is_zibelan {
+                    2
+                } else {
+                    3
+                };
 
-                if action_pill_button(ui, "Offline", is_offline, p).clicked() {
-                    self.lan_server = None;
-                    self.apply_online_profile(false, "relay", "", None);
-                    self.notify("Modo Offline activado.", false);
-                }
-                if action_pill_button(ui, "Host LAN (Wi-Fi)", is_host, p).clicked() {
-                    if self.lan_server.is_none() {
-                        self.start_lan_host_and_connect();
-                    } else if let Some(srv) = &self.lan_server {
-                        let p_num = srv.port;
-                        self.apply_online_profile(true, "relay", &format!("127.0.0.1:{}", p_num), None);
-                        self.notify("Conectado como Host LAN.", false);
+                if let Some(pick) = segmented_control(
+                    ui,
+                    "online_profile_seg",
+                    &["Offline", "Host LAN (Wi-Fi)", "Cliente LAN", "Zibelan Público"],
+                    cur_mode,
+                    p,
+                ) {
+                    match pick {
+                        0 => {
+                            self.lan_server = None;
+                            self.apply_online_profile(false, "relay", "", None);
+                            self.notify("Modo Offline activado.", false);
+                        }
+                        1 => {
+                            if self.lan_server.is_none() {
+                                self.start_lan_host_and_connect();
+                            } else if let Some(srv) = &self.lan_server {
+                                let p_num = srv.port;
+                                self.apply_online_profile(true, "relay", &format!("127.0.0.1:{}", p_num), None);
+                                self.notify("Conectado como Host LAN.", false);
+                            }
+                        }
+                        2 => {
+                            self.lan_server = None;
+                            self.apply_online_profile(true, "relay", "", None);
+                            self.discovered_rooms = lan_server::discover_lan_rooms(450);
+                            if let Some(first) = self.discovered_rooms.first() {
+                                self.notify(format!("Sala '{}' encontrada ({}). Pulsa Unirse abajo.", first.room, first.addr), false);
+                            } else {
+                                self.notify("Modo Cliente LAN listo. Busca salas o escribe la IP del host.", false);
+                            }
+                        }
+                        _ => {
+                            self.lan_server = None;
+                            self.apply_online_profile(true, "zibelan", "64.177.48.215:5000", Some("mundo"));
+                            online_sync::check_public_world_status(Arc::clone(&self.public_world_state));
+                            self.notify("Zibelan Público configurado (64.177.48.215:5000).", false);
+                        }
                     }
-                }
-                if action_pill_button(ui, "Cliente LAN", is_client, p).clicked() {
-                    self.lan_server = None;
-                    self.apply_online_profile(true, "relay", "", None);
-                    self.discovered_rooms = lan_server::discover_lan_rooms(450);
-                    if let Some(first) = self.discovered_rooms.first() {
-                        self.notify(format!("Sala '{}' encontrada ({}). Pulsa Unirse abajo.", first.room, first.addr), false);
-                    } else {
-                        self.notify("Modo Cliente LAN listo. Busca salas o escribe la IP del host.", false);
-                    }
-                }
-                if action_pill_button(ui, "Zibelan Público", is_pub, p).clicked() {
-                    self.lan_server = None;
-                    self.apply_online_profile(true, "zibelan", "64.177.48.215:5000", Some("mundo"));
-                    online_sync::check_public_world_status(Arc::clone(&self.public_world_state));
-                    self.notify("Zibelan Público configurado (64.177.48.215:5000).", false);
                 }
             });
 
@@ -2436,22 +2721,58 @@ impl LauncherApp {
                 if action_pill_button(ui, "Ver jugadores online", false, p).clicked() {
                     online_sync::check_public_world_status(Arc::clone(&self.public_world_state));
                 }
+                let (ok_bins, tot_bins) = self.bin_integrity;
+                if tot_bins > 0 {
+                    badge_chip(
+                        ui,
+                        &format!("Caché bin/ {}/{}", ok_bins, tot_bins),
+                        if ok_bins == tot_bins { p.accent_green } else { p.accent_primary },
+                        p,
+                    );
+                }
+                if action_pill_button(ui, "Verificar bin/", false, p).clicked() {
+                    let bdir = Self::local_bin_dir();
+                    let recorded = self.cache.record_bin_hashes(&bdir);
+                    if recorded > 0 {
+                        let _ = self.cache.save();
+                    }
+                    self.bin_integrity = self.cache.verify_bin_hashes_offline(&bdir);
+                    self.notify(
+                        format!(
+                            "Integridad bin/ offline verificada ({}/{}).",
+                            self.bin_integrity.0, self.bin_integrity.1
+                        ),
+                        false,
+                    );
+                }
             });
 
+            let mut sync_finished = false;
             if let Ok(st) = self.online_pack_state.lock() {
                 match &*st {
                     OnlinePackSyncState::Idle => {}
                     OnlinePackSyncState::Syncing(m) => {
+                        self.recorded_bin_pack = false;
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
                         ui.label(RichText::new(m).size(11.5).color(p.accent_secondary));
                     }
                     OnlinePackSyncState::Done(m) => {
+                        sync_finished = true;
                         ui.label(RichText::new(m).size(11.5).color(p.accent_green).strong());
                     }
                     OnlinePackSyncState::Error(e) => {
                         ui.label(RichText::new(e).size(11.5).color(p.accent_red));
                     }
                 }
+            }
+            if sync_finished && !self.recorded_bin_pack {
+                let bdir = Self::local_bin_dir();
+                let n = self.cache.record_bin_hashes(&bdir);
+                if n > 0 {
+                    let _ = self.cache.save();
+                }
+                self.bin_integrity = self.cache.verify_bin_hashes_offline(&bdir);
+                self.recorded_bin_pack = true;
             }
             if let Ok(ws) = self.public_world_state.lock() {
                 match &*ws {
@@ -2493,8 +2814,7 @@ impl LauncherApp {
             );
             ui.add_space(8.0);
 
-            if let Some(srv) = &self.lan_server {
-                let snap = srv.snapshot();
+            if let Some((snap, mut share_save)) = self.lan_server.as_ref().map(|s| (s.snapshot(), s.share_coop_save())) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
 
                 ui.horizontal(|ui| {
@@ -2543,6 +2863,43 @@ impl LauncherApp {
                             .size(11.5)
                             .color(p.accent_secondary),
                     );
+                }
+
+                ui.add_space(6.0);
+                if animated_toggle(
+                    ui,
+                    &mut share_save,
+                    "Permitir que el otro PC copie mi última partida co-op",
+                    Some("Opt-in seguro: el cliente recibe tu último .sav + respaldo automático previo"),
+                    p,
+                ) {
+                    if let Some(srv) = &self.lan_server {
+                        srv.set_share_coop_save(share_save);
+                    }
+                }
+
+                let host_ip_port = self
+                    .local_ips
+                    .first()
+                    .map(|e| format!("{}:{}", e.ip, snap.port))
+                    .unwrap_or_else(|| format!("127.0.0.1:{}", snap.port));
+                ui.add_space(4.0);
+                if action_pill_button(ui, "Exportar Kit LAN Portátil (.zip)", false, p).clicked() {
+                    if let Some(out) = rfd::FileDialog::new()
+                        .set_file_name("Reloaded-Kit-LAN-Jugador2.zip")
+                        .add_filter("ZIP", &["zip"])
+                        .save_file()
+                    {
+                        match GameImporter::export_portable_lan_bundle(
+                            &out,
+                            &self.config,
+                            &bin_dir,
+                            &host_ip_port,
+                        ) {
+                            Ok(n) => self.notify(format!("Kit LAN portátil creado ({} archivos).", n), false),
+                            Err(e) => self.notify(e, true),
+                        }
+                    }
                 }
 
                 if !snap.logs.is_empty() {
@@ -2618,6 +2975,28 @@ impl LauncherApp {
                                     }
                                 } else {
                                     self.notify(format!("Conectado a sala de {} ({}).", rm.host_name, rm.addr), false);
+                                }
+                            }
+                            if action_pill_button(ui, "Sync Mods LAN", false, p).clicked() {
+                                match lan_server::sync_mods_from_lan(&rm.addr, &self.config.game_path) {
+                                    Ok(msg) => {
+                                        self.refresh_all();
+                                        self.notify(msg, false);
+                                    }
+                                    Err(e) => self.notify(e, true),
+                                }
+                            }
+                            if action_pill_button(ui, "Recibir Save Co-op", false, p).clicked() {
+                                match lan_server::fetch_coop_save_from_lan(
+                                    &rm.addr,
+                                    &self.config.game_path,
+                                    &self.config.backups_dir,
+                                ) {
+                                    Ok(msg) => {
+                                        self.refresh_all();
+                                        self.notify(msg, false);
+                                    }
+                                    Err(e) => self.notify(e, true),
                                 }
                             }
                         });
@@ -2764,7 +3143,7 @@ impl LauncherApp {
                     .strong(),
             );
             ui.label(
-                RichText::new("Incluye: Auto-conexión LAN directa al cargar .sav (sin pasar por menú Zibelan), etiquetas LAN propias in-game, selector gráfico ANGLE/DX12/Vulkan/OpenGL, SoundFont musica.sf2 universal y reconexión ante micro-cortes Wi-Fi.")
+                RichText::new("Incluye: Capa nativa C + Win32 (DXGI hardware probe, Plan Alto Rendimiento, GPU dedicada HKCU y WinHTTP sin consola), Ficha Viva de Entrenador (.gif + 6 Pokémon + última ranura real), controles segmentados adaptados al tema, caché offline SHA-256 en bin/ y Kit LAN Portátil + Sync Mods/Co-op.")
                     .size(11.5)
                     .color(p.text_secondary),
             );

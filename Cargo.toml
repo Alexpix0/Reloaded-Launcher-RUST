@@ -1,6 +1,6 @@
 [package]
 name = "reloaded-launcher"
-version = "0.9.1"
+version = "1.0.0"
 edition = "2021"
 authors = ["Alexpix0"]
 license = "GPL-2.0-only"
@@ -21,7 +21,12 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 sevenz-rust = "0.6"
 gilrs = "0.11"
 rfd = "0.15"
+gif = "0.13"
+png = "0.17"
 reloaded-cleanroom = { path = "crates/reloaded-cleanroom" }
+
+[build-dependencies]
+cc = "1.2"
 
 [profile.dev]
 opt-level = 0

@@ -74,18 +74,22 @@ pub fn parse_estado_json(body: &str) -> (usize, String) {
     (players, status_txt)
 }
 
-/// Consulta `GET https://reloadedonline.duckdns.org/api/estado` en segundo plano.
+/// Consulta `GET https://reloadedonline.duckdns.org/api/estado` en segundo plano vía WinHTTP nativo (fallback PowerShell).
 pub fn check_public_world_status(state: Arc<Mutex<PublicWorldState>>) {
     if let Ok(mut g) = state.lock() {
         *g = PublicWorldState::Checking;
     }
     thread::spawn(move || {
-        let script = format!(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-            (Invoke-WebRequest -Uri '{}/api/estado' -UseBasicParsing -TimeoutSec 10).Content",
-            ONLINE_SITE
-        );
-        let next = match run_ps_hidden(&script) {
+        let res = crate::win_opt::http_get_https("reloadedonline.duckdns.org", 443, "/api/estado")
+            .or_else(|_| {
+                let script = format!(
+                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                    (Invoke-WebRequest -Uri '{}/api/estado' -UseBasicParsing -TimeoutSec 10).Content",
+                    ONLINE_SITE
+                );
+                run_ps_hidden(&script)
+            });
+        let next = match res {
             Ok(body) => {
                 let (players, raw) = parse_estado_json(&body);
                 PublicWorldState::Online { players, raw }

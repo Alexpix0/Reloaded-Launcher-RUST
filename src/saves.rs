@@ -62,9 +62,10 @@ impl SaveManager {
         save::digest_bytes(bytes).to_string()
     }
 
-    /// Lista los archivos de guardado (.sav) en la carpeta del juego
+    /// Lista los archivos de guardado (.sav / .savc / .savb) reales más recientes por cada ranura (1..=10)
     pub fn scan_saves(game_dir: &Path) -> Vec<SaveFileInfo> {
         let mut saves = Vec::new();
+        let partidas_dir = game_dir.join("data").join("partidas");
 
         for slot in 1..=10 {
             let candidates = [
@@ -72,24 +73,39 @@ impl SaveManager {
                 game_dir.join(format!("partida{}.sav", slot)),
                 game_dir.join(format!("Save{}.sav", slot)),
                 game_dir.join(format!("save{}.sav", slot)),
+                partidas_dir.join(format!("reloaded{}.savc", slot)),
+                partidas_dir.join(format!("reloaded{}.sav", slot)),
+                partidas_dir.join(format!("reloaded{}.savb", slot)),
             ];
 
+            let mut best: Option<(PathBuf, fs::Metadata, Option<std::time::SystemTime>)> = None;
             for path in candidates {
-                if path.is_file() {
-                    if let Ok(metadata) = fs::metadata(&path) {
-                        let bytes = fs::read(&path).unwrap_or_default();
-                        let digest_hex = Self::digest_hex(&bytes);
-
-                        saves.push(SaveFileInfo {
-                            slot,
-                            path,
-                            file_size: metadata.len(),
-                            last_modified: metadata.modified().ok(),
-                            digest_hex,
-                        });
-                        break;
-                    }
+                if !path.is_file() {
+                    continue;
                 }
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                let modified = meta.modified().ok();
+                let replace = match &best {
+                    None => true,
+                    Some((_, _, best_mod)) => modified > *best_mod,
+                };
+                if replace {
+                    best = Some((path, meta, modified));
+                }
+            }
+
+            if let Some((path, metadata, last_modified)) = best {
+                let bytes = fs::read(&path).unwrap_or_default();
+                let digest_hex = Self::digest_hex(&bytes);
+                saves.push(SaveFileInfo {
+                    slot,
+                    path,
+                    file_size: metadata.len(),
+                    last_modified,
+                    digest_hex,
+                });
             }
         }
 
