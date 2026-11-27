@@ -1,13 +1,14 @@
-# Roadmap Oficial — Reloaded Launcher & Motor OpenGMK (`v0.9.1` → `v1.3.0`)
+# Roadmap Oficial — Reloaded Launcher & Motor OpenGMK (`v0.9.1` → `v1.4.0`)
 
-Documento vivo de versiones e hitos técnicos guardado en la raíz del proyecto (`ROAD.md`).
+Documento vivo de versiones, hitos funcionales y deuda técnica guardado en la raíz del proyecto (`ROAD.md`). Complementado con la hoja de ruta específica del motor en [docs/ROADMAP-OPENGMK.md](docs/ROADMAP-OPENGMK.md).
 
 ```mermaid
 flowchart LR
     V91["v0.9.1 ✓ COMPLETADA<br/>LAN Zero-Clicks & Etiquetas<br/>(Ideas 1–5)"] --> V101["v1.0.0 / v1.0.1 ✓ COMPLETADA<br/>Capa C/Win32, Ficha Viva 3x2,<br/>Sprites 1025 & Estética<br/>(Ideas 6–10)"]
-    V101 --> V110["v1.1.0 ✓ COMPLETADA<br/>Fix FPS/Tirones 60-120-Libre,<br/>Mando Visual Pro & Menú In-Game<br/>+ Speedhack (Ideas 11–13)"]
-    V110 --> V120["v1.2.0 ★ SIGUIENTE<br/>Lobby LAN Vivo, Ping/Jitter<br/>y Chat Directo (Ideas 14–18)"]
+    V101 --> V113["v1.1.0 → v1.1.3 ✓ COMPLETADA<br/>Fix FPS, Mando Visual Pro,<br/>Menú Responsivo, F1-F9 & Auditoría<br/>(Ideas 11–13)"]
+    V113 --> V120["v1.2.0 ★ SIGUIENTE<br/>Lobby LAN Vivo, Ping/Jitter<br/>y Chat Directo (Ideas 14–18)"]
     V120 --> V130["v1.3.0<br/>Perfiles Co-op, Equipo 6P .TEAM<br/>e IPC Desktop (Ideas 19–23)"]
+    V130 --> V140["v1.4.0<br/>Refactor UI, IShellLinkW,<br/>Parches OpenGMK & Updater SHA-256<br/>(Ideas 24–28)"]
 ```
 
 ---
@@ -34,7 +35,7 @@ flowchart LR
 
 ---
 
-## Fase 3 (`v1.1.0` → `v1.1.1`) — Rendimiento Ultra-Fluido, Mapeo Visual de Mando & Menú In-Game + Speedhack *(Completada)*
+## Fase 3 (`v1.1.0` → `v1.1.3`) — Rendimiento Ultra-Fluido, Mapeo Visual de Mando, Menú In-Game & Fidelidad Original *(Completada)*
 
 11. **[x] Estabilización de Caídas y Tirones a 60 / 120 / Sin Límite (`OpenGMK` + `Launcher`)**:
    - *Sleep híbrido + spin-wait* (`hybrid_sleep_until` en `game.rs`) reemplazando `std::thread::sleep` en `RenderMode::Fixed` y `Native`.
@@ -72,3 +73,23 @@ flowchart LR
 21. **Restauración instantánea (`Undo`) y backup automático post-cierre (`saves.rs`)**: rollback atómico de un clic al estado previo a la sesión.
 22. **Perfiles de Mando y Teclado exportables (`controls.rs`)**: presets (`Teclado Clásico`, `Mando Xbox`, `Mando PS4/PS5`, `Co-op Portátil`) compartibles/exportables sobre `OPENGMK_CONTROLS`.
 23. **Discord Rich Presence por IPC nativo (`\\.\pipe\discord-ipc-0`)**: cliente IPC en Rust puro (opcional en **Ajustes**) mostrando modo activo (`En Sala LAN`, `Offline 120 FPS`, `Zibelan Público`).
+
+---
+
+## Fase 6 (`v1.4.0`) — Refactor Arquitectónico, Actualizador Dual & Sincronización OpenGMK *(Ideas 24–28)*
+
+24. **Modularización limpia de `src/ui.rs`**: dividir por pestaña (`ui/play.rs`, `ui/saves.rs`, `ui/online.rs`, `ui/controls.rs`, `ui/importer.rs`, `ui/mods.rs`, `ui/settings.rs`) manteniendo intacto el estado compartido, las pruebas offline y la tasa `0%` CPU en reposo.
+25. **Accesos directos Win32 sin PowerShell (`native/win_opt.c`)**: creación nativa de `.lnk` mediante COM (`IShellLinkW` + `IPersistFile`) ejecutada fuera del hilo UI con validación estricta de rutas.
+26. **Auto-Actualizador Dual con Verificación Criptográfica (`updater.rs`)**: actualización atómica verificada por SHA-256 tanto de `Reloaded-Launcher.exe` como de `bin/gm8emulator.exe` desde GitHub Releases (`Alexpix0/Reloaded-Launcher-RUST`) con rollback si falla el reemplazo.
+27. **Trazabilidad y Parches Limpios del Motor OpenGMK ([docs/ROADMAP-OPENGMK.md](docs/ROADMAP-OPENGMK.md))**: versionado clean-room de los parches aplicados al runner (`F1–F9`, Menú Rápido responsivo, pacing híbrido, DX12/Vulkan/ANGLE) y corrección de timeouts loopback en tests mock de `reloaded-online` bajo Windows paralelo.
+28. **Telemetría Offline de Frame Pacing & Modpacks Comunidad (`logger.rs` + `mods_manager.rs`)**: registro opcional de percentiles (`1% low`, `frametime ms`) y validación/activación en 1 clic de paquetes de mods compatibles sin tocar los archivos base del juego.
+
+---
+
+## Backlog Técnico & Reglas de Evolución Futura
+
+| Área | Objetivo Técnico | Restricción / Compuerta |
+| :--- | :--- | :--- |
+| **Compatibilidad de Config/Saves** | Mantener migración automática desde versiones previas (`launcher_config.json`, `launcher_stats.json`, `launcher_cache.json`, `controls.conf`, `.sav`) | Todo campo nuevo con `#[serde(default)]` + escritura atómica `.tmp` + `.bak` |
+| **Clean-Room & Git** | Cero binarios `.exe`, `.sav`, `.zip` o scripts GML privativos en el historial Git | Distribuir ejecutables únicamente vía GitHub Releases |
+| **Compuerta de Calidad** | Cero warnings nuevos y cero regresiones antes de cada tag | `cargo check --workspace` + `cargo test --workspace --offline` (`275+` tests) |

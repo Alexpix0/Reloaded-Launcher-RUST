@@ -1,6 +1,8 @@
-# 🚀 Reloaded Launcher (Windows 64-bit)
+# 🚀 Reloaded Launcher (Windows 64-bit) — `v1.1.3`
 
-Un launcher y supervisor nativo desarrollado en **Rust** para **Windows 10 y 11**, diseñado para llevar la experiencia de **Pokémon Reloaded** al estándar moderno de PC mediante el motor cleanroom **OpenGMK**.
+Un launcher y supervisor nativo desarrollado en **Rust + C (Win32)** para **Windows 10 y 11**, diseñado para llevar la experiencia de **Pokémon Reloaded** al estándar moderno de PC mediante el motor cleanroom **OpenGMK**.
+
+> 🗺️ **Planificación y futuro del proyecto:** consulta el [Roadmap Oficial (`ROAD.md`)](ROAD.md) y la hoja de ruta técnica del motor en [docs/ROADMAP-OPENGMK.md](docs/ROADMAP-OPENGMK.md).
 
 ---
 
@@ -12,14 +14,16 @@ Este proyecto es una **reinvención y evolución de esa idea adaptada a PC**. En
 
 ---
 
-## ✨ Características Principales
+## ✨ Características Principales (`v1.1.3`)
 
-* **⚡ Rendimiento Nativo de 64 bits:** Ejecución limpia sobre el motor OpenGMK en Rust, optimizado para procesadores x86_64 multinúcleo modernos.
-* **🎯 Interpolación de Frames (60 y 120 FPS):** Soporte para tasas de refresco fluidas de 60 FPS, 120 FPS o VSync automático, eliminando los tirones del motor clásico sin romper la sincronización interna del juego.
-* **🛡️ Protección Atómica de Partidas:** Cada vez que pulsas *Iniciar*, el launcher genera un snapshot de respaldo con marca de tiempo y verificación criptográfica (SHA-256). Si hay un corte de luz o fallo del sistema, tu partida original está 100% a salvo.
-* **📦 Filosofía Clean-Room (Tú pones el juego):** El launcher es 100% libre de assets propietarios. Solo descargas el ejecutable, seleccionas tu `.zip` de Pokémon Reloaded (o tu carpeta existente) en la pestaña de importación y el launcher lo deja todo listo.
-* **⚡ Caché Rápida CRC32:** Guarda los hashes de los archivos ya verificados para saltarse escaneos pesados de assets, iniciando en décimas de segundo.
-* **🩺 Supervisor de Procesos:** Si el juego llega a cerrarse o dar error, el launcher no desaparece: detecta el código de salida, captura el registro y te muestra el diagnóstico exacto.
+* **⚡ Rendimiento Nativo de 64 bits + Capa C Win32:** Ejecución limpia sobre OpenGMK en Rust, sonda DXGI/RAM/CPU `< 1 ms`, frecuencia real del monitor, perfil Alto Rendimiento temporal sin UAC y preferencia de GPU dedicada en `HKCU`.
+* **🎯 Frame Pacing Híbrido (30 / 60 / 120 FPS / VSync / Libre):** Eliminación de tirones sin alterar la velocidad lógica base, buffers OpenGL sin realojamiento e interpolación de cámara.
+* **⚡ Menú Rápido In-Game Responsivo & Speedhack (`x0.5`–`x20`):** Overlay OpenGL nítido (`1x`/`2x` con fuente Arimo integrada) adaptable a pantallas `16:9`, `4:3` y `4:8`, tecla libre configurable desde el Launcher (`F11` por defecto / `Select + Start`) y **Turbo Directo** (`F8` por defecto) bloqueado automáticamente a `x1.0` en Zibelan Público.
+* **🎮 Fidelidad Completa a *The Last Beta* (`F1–F12`):** Conserva intactos `F1` (ayuda integrada), `F2` (reinicio), `F3` (cheats in-game), `F4` / `Alt+Enter` (pantalla completa nativa), `F5`/`F6` (guardado/carga), `F7` (cambio de aspecto de pantalla) y `F9` (captura PNG).
+* **🕹️ Mapeo Visual en Vivo de Mando:** Diagramas interactivos en tiempo real para Xbox Series, PS5 DualSense, PS4 DualShock, Switch Pro y mando genérico (`gilrs` + `controls.conf`).
+* **🛡️ Protección Atómica + Ficha Viva 3×2:** Snapshots SHA-256 antes de cada sesión con rollback, caché local de 1025 sprites Pokémon y Ficha de Entrenador por ranura.
+* **🌐 Wi-Fi / Hotspot LAN Relay & Sync Online SHA-256:** Servidor Relay LAN integrado 100% compatible con ROZ y descarga verificada de componentes sin depender de stubs GUI externos.
+* **📦 Filosofía Clean-Room (Tú pones el juego):** Libre de assets propietarios. Solo seleccionas tu `.zip` / `.7z` de Pokémon Reloaded en el Importador y el launcher lo deja listo.
 
 ---
 
@@ -40,18 +44,29 @@ Este proyecto es una **reinvención y evolución de esa idea adaptada a PC**. En
 
 ```text
 Reloaded-Launcher-RUST/
+├── assets/controllers/        # Diagramas de mandos embebidos en el binario
 ├── crates/
-│   └── reloaded-cleanroom/     # Lógica cleanroom de guardado y utilidades seguras
+│   └── reloaded-cleanroom/    # Lógica cleanroom de guardado, ROZ y utilidades SHA-256
+├── docs/                      # Reglas y roadmaps técnicos del motor (ROADMAP-OPENGMK.md)
+├── native/
+│   └── win_opt.c              # Micro-módulo C/Win32 (DXGI, WinHTTP streaming, energía/Hz)
 ├── src/
-│   ├── config.rs              # Configuración persistente (launcher_config.json)
-│   ├── cache.rs               # Caché CRC32 para validación ultrarrápida
-│   ├── saves.rs               # Escaneo y backups atómicos con timestamp
-│   ├── importer.rs            # Extracción segura de ZIPs y detección de payloads
-│   ├── runner.rs              # Supervisor en hilo secundario para gm8emulator
-│   ├── ui.rs                  # Interfaz gráfica en egui/eframe con tema oscuro
-│   └── main.rs                # Punto de entrada de la aplicación
+│   ├── config.rs              # Configuración persistente atómica (launcher_config.json)
+│   ├── controls.rs            # Mapeo de teclado/mando (controls.conf + gatillos)
+│   ├── gamepad_visual.rs      # Renderizado interactivo en vivo de mandos
+│   ├── importer.rs / cache.rs # Extracción segura ZIP/7z y caché CRC32
+│   ├── lan_server.rs          # Relay LAN TCP/UDP compatible ROZ + sync co-op
+│   ├── logger.rs / paths.rs   # Logging rotativo y rutas portables/AppData
+│   ├── online_sync.rs / online_diag.rs # Sync SHA-256 y diagnóstico offline
+│   ├── pkmn_sprites.rs / trainer_card.rs # Caché de sprites y Ficha Viva 3×2
+│   ├── runner.rs              # Supervisor de gm8emulator.exe y variables OpenGMK
+│   ├── saves.rs / stats.rs    # Escaneo, snapshots SHA-256, retención y auditoría
+│   ├── updater.rs             # Actualizador vía GitHub Releases
+│   ├── win_opt.rs / win_tray.rs / win_icon.rs # Bridges Win32 / Bandeja / Icono
+│   └── ui.rs / ui_widgets.rs / main.rs # Interfaz egui/eframe + temas
 ├── Cargo.toml
-└── .gitignore                 # Estricto cleanroom (ignora game/, bins y zips)
+├── ROAD.md                    # Roadmap oficial (v0.9.1 → v1.4.0+)
+└── .gitignore                 # Estricto cleanroom (ignora game/, bins, logs y .exe)
 ```
 
 ---
